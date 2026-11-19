@@ -5935,13 +5935,16 @@ app.get('/api/store-domains', async (req, res) => {
         await settingsLoadPromise;
         const stored = JSON.parse(JSON.stringify(memorySettings.storeDomains || DEFAULT_STORE_DOMAINS));
         const primaryStoreUrl = normalizeAdminHttpsUrl(stored.primaryStoreUrl, DEFAULT_STORE_DOMAINS.primaryStoreUrl);
-        const keyGatewayUrl = normalizeAdminHttpsUrl(stored.keyGatewayUrl, DEFAULT_STORE_DOMAINS.keyGatewayUrl);
+        let keyGatewayUrl = normalizeAdminHttpsUrl(stored.keyGatewayUrl, DEFAULT_STORE_DOMAINS.keyGatewayUrl);
         const searchBackendUrl = normalizeTrustedUrl(stored.searchBackendUrl, TRUSTED_SEARCH_ORIGINS, DEFAULT_STORE_DOMAINS.searchBackendUrl);
         const list = Array.isArray(stored.allowedDomains)
             ? stored.allowedDomains.map(value => normalizeAdminHttpsUrl(value, '')).filter(Boolean)
             : [];
         if (primaryStoreUrl && !list.includes(primaryStoreUrl)) {
             list.unshift(primaryStoreUrl);
+        }
+        if (!keyGatewayUrl || keyGatewayUrl === primaryStoreUrl || list.includes(keyGatewayUrl)) {
+            keyGatewayUrl = DEFAULT_STORE_DOMAINS.keyGatewayUrl;
         }
         const domains = { primaryStoreUrl, keyGatewayUrl, searchBackendUrl, allowedDomains: [...new Set(list)], updatedAt: Number(stored.updatedAt) || 0 };
 
@@ -5981,6 +5984,9 @@ app.post('/api/admin/store-domains', verifyAdmin, rateLimit('admin'), async (req
             : (primaryStoreUrl ? [primaryStoreUrl] : []);
         if (primaryStoreUrl && !allowedDomains.includes(primaryStoreUrl)) {
             allowedDomains.unshift(primaryStoreUrl);
+        }
+        if (keyGatewayUrl && (keyGatewayUrl === primaryStoreUrl || allowedDomains.includes(keyGatewayUrl))) {
+            return res.status(400).json({ success: false, error: 'Key Gateway URL cannot be the same as Primary Store URL. Enter your Key site URL (e.g. https://nmc-pass.vercel.app).' });
         }
 
         const payload = {
