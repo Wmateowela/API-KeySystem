@@ -82,7 +82,7 @@ const DEFAULT_PROVIDER_SETTINGS = {
 };
 const DEFAULT_STORE_DOMAINS = {
     primaryStoreUrl: 'https://buyrobux-store.pages.dev',
-    keyGatewayUrl: 'https://nmc-key.vercel.app',
+    keyGatewayUrl: 'https://nmc-pass.vercel.app',
     allowedDomains: ['https://buyrobux-store.pages.dev', 'https://pathan-sand.vercel.app'],
     searchBackendUrl: 'https://roblox-backend-1jck.onrender.com'
 };
@@ -116,6 +116,18 @@ function getProviderDurationHours(provider) {
 
 function ipToRtdbKey(ip) {
     return String(ip || '').replace(/\./g, '_').replace(/:/g, '-');
+}
+
+// Remote clear-cache timestamps pushed to users via /api/heartbeat
+let globalClearCacheAt = 0;
+const ipClearCacheMap = new Map();
+const keyClearCacheMap = new Map();
+
+function getEffectiveClearCacheAt(ip, cleanKey) {
+    const normIp = ip && typeof normalizeIp === 'function' ? normalizeIp(ip) : String(ip || '').trim();
+    const byIp = normIp ? (ipClearCacheMap.get(normIp) || 0) : 0;
+    const byKey = cleanKey ? (keyClearCacheMap.get(String(cleanKey).trim().toUpperCase()) || 0) : 0;
+    return Math.max(globalClearCacheAt || 0, byIp, byKey);
 }
 
 async function loadSettingsFromStorage() {
@@ -300,7 +312,7 @@ async function recordDailyKeyGeneration(key, keyData) {
         rec.totalKeysGenerated = (rec.totalKeysGenerated || 0) + 1;
         if (provider === 'lootlabs') rec.lootlabsCount = (rec.lootlabsCount || 0) + 1;
         else if (provider === 'linkvertise') rec.linkvertiseCount = (rec.linkvertiseCount || 0) + 1;
-        else if (provider === 'workink') rec.workinkCount = (rec.workinkCount || 0) + 1;
+        else if (provider === 'workink' || provider === 'nmc_ads') rec.workinkCount = (rec.workinkCount || 0) + 1;
         else if (provider === 'admin') rec.adminCount = (rec.adminCount || 0) + 1;
         else rec.otherCount = (rec.otherCount || 0) + 1;
 
@@ -771,6 +783,36 @@ function setupRTDBListeners() {
             } catch (e) {}
         });
 
+        rtdb.ref('adminClearCache').on('value', (snap) => {
+            try {
+                const val = snap.val();
+                if (!val || typeof val !== 'object') return;
+                if (Number(val.globalAt) > globalClearCacheAt) {
+                    globalClearCacheAt = Number(val.globalAt);
+                }
+                if (val.ips && typeof val.ips === 'object') {
+                    for (const entry of Object.values(val.ips)) {
+                        if (entry && entry.ip && Number(entry.at) > 0) {
+                            const norm = normalizeIp(entry.ip);
+                            if (norm && Number(entry.at) > (ipClearCacheMap.get(norm) || 0)) {
+                                ipClearCacheMap.set(norm, Number(entry.at));
+                            }
+                        }
+                    }
+                }
+                if (val.keys && typeof val.keys === 'object') {
+                    for (const entry of Object.values(val.keys)) {
+                        if (entry && entry.key && Number(entry.at) > 0) {
+                            const cleanK = String(entry.key).trim().toUpperCase();
+                            if (cleanK && Number(entry.at) > (keyClearCacheMap.get(cleanK) || 0)) {
+                                keyClearCacheMap.set(cleanK, Number(entry.at));
+                            }
+                        }
+                    }
+                }
+            } catch (e) {}
+        });
+
         // Prune stale serverPresence from memory and RTDB every 15 minutes
         setInterval(() => {
             const now = Date.now();
@@ -1086,15 +1128,20 @@ const LOOTLABS_NUM_TASKS = parseInt(process.env.LOOTLABS_NUM_TASKS || '5', 10);
 const LOOTLABS_THEME = parseInt(process.env.LOOTLABS_THEME || '1', 10);
 const LOOTLABS_POSTBACK_SECRET = String(process.env.LOOTLABS_POSTBACK_SECRET || '').trim();
 
-// Work.ink Configuration
-const WORKINK_API_TOKEN = String(process.env.WORKINK_API_TOKEN || '').trim();
-const WORKINK_TARGET_LINK = process.env.WORKINK_TARGET_LINK || 'https://work.ink/2Dqp/unlock-the-12h-key';
-const WORKINK_LOCAL_LINK = process.env.WORKINK_LOCAL_LINK || 'https://work.ink/2Dqp/key-bylocal-side';
-const WORKINK_POSTBACK_SECRET = String(process.env.WORKINK_POSTBACK_SECRET || '').trim();
-const WORKINK_MIN_COMPLETE_SECS = parseInt(process.env.WORKINK_MIN_COMPLETE_SECS || '15', 10);
+// NMC Ads Configuration (replaces Work.ink with self-hosted 3-step Adsterra flow)
+const NMC_ADS_LIVE_URL = process.env.NMC_ADS_LIVE_URL || 'https://nmc-ads.pages.dev';
+const NMC_ADS_LOCAL_URL = process.env.NMC_ADS_LOCAL_URL || 'http://localhost:5050';
+const NMC_ADS_HMAC_SECRET = String(process.env.NMC_ADS_HMAC_SECRET || process.env.WORKINK_POSTBACK_SECRET || 'nmc_ads_hmac_secret_2026_buyrblx_9f4c2a7e1b8d3056').trim();
+const NMC_ADS_STEP1_SECS = Math.max(5, parseInt(process.env.NMC_ADS_STEP1_SECS || '15', 10));
+const NMC_ADS_STEP2_SECS = Math.max(5, parseInt(process.env.NMC_ADS_STEP2_SECS || '15', 10));
+const NMC_ADS_STEP3_SECS = Math.max(5, parseInt(process.env.NMC_ADS_STEP3_SECS || '15', 10));
+const NMC_ADS_SESSION_TTL_MS = Math.max(300, parseInt(process.env.NMC_ADS_SESSION_TTL_SECS || '3600', 10)) * 1000;
+const NMC_ADS_CLAIM_TTL_MS = Math.max(30, parseInt(process.env.NMC_ADS_CLAIM_TTL_SECS || '300', 10)) * 1000;
 
 // Frontend base URL (for postback redirects)
-const FRONTEND_BASE_URL = process.env.FRONTEND_BASE_URL || 'https://nmc-key.vercel.app';
+const FRONTEND_BASE_URL = process.env.FRONTEND_BASE_URL || 'https://nmc-pass.vercel.app';
+// Server-side CSS unlock secret issued ONLY to Admin-approved Store Domains via /api/store-domains
+const STORE_STYLE_SECRET = String(process.env.STORE_STYLE_SECRET || 'nmc_st_7119e330a9183bb7c6460d365f479d5e6928e85f3990b164').trim();
 
 function envOriginSet(name, defaults) {
     return new Set([
@@ -1105,10 +1152,13 @@ function envOriginSet(name, defaults) {
     }).filter(Boolean));
 }
 
-const TRUSTED_WEB_ORIGINS = envOriginSet('CORS_ALLOWED_ORIGINS', [
+const TRUSTED_WEB_ORIGINS = envOriginSet('NMC_ADS_ALLOWED_ORIGINS', [
+    ...String(process.env.CORS_ALLOWED_ORIGINS || '').split(','),
     'https://buyrobux-store.pages.dev',
     'https://pathan-sand.vercel.app',
+    'https://nmc-pass.vercel.app',
     'https://nmc-key.vercel.app',
+    'https://nmc-ads.pages.dev',
     'https://robox-6nc.pages.dev',
     'https://pathan-keys.pages.dev',
     'https://admin-pathan.vercel.app',
@@ -1126,7 +1176,9 @@ const TRUSTED_SEARCH_ORIGINS = envOriginSet('TRUSTED_SEARCH_ORIGINS', [
 const TRUSTED_STORE_ORIGINS = envOriginSet('TRUSTED_STORE_ORIGINS', [
     'https://buyrobux-store.pages.dev',
     'https://pathan-sand.vercel.app',
+    'https://nmc-pass.vercel.app',
     'https://nmc-key.vercel.app',
+    'https://nmc-ads.pages.dev',
     'https://robox-6nc.pages.dev',
     'https://pathan-keys.pages.dev'
 ]);
@@ -1153,6 +1205,32 @@ function isPrivateDevelopmentOrigin(origin) {
     } catch (e) { return false; }
 }
 
+function normalizeAdminHttpsUrl(value, fallback = '') {
+    try {
+        const parsed = new URL(String(value || '').trim());
+        if (parsed.username || parsed.password) return fallback;
+        const origin = parsed.origin.toLowerCase();
+        if (parsed.protocol === 'https:') return origin;
+        if (isLoopbackOrigin(origin) || isPrivateDevelopmentOrigin(origin)) return origin;
+        return fallback;
+    } catch (e) { return fallback; }
+}
+
+function getDynamicStoreOrigins() {
+    const out = new Set();
+    const sd = memorySettings.storeDomains || DEFAULT_STORE_DOMAINS;
+    const candidates = [
+        sd.primaryStoreUrl,
+        sd.keyGatewayUrl,
+        ...(Array.isArray(sd.allowedDomains) ? sd.allowedDomains : [])
+    ];
+    for (const c of candidates) {
+        const norm = normalizeAdminHttpsUrl(c, '');
+        if (norm) out.add(norm);
+    }
+    return out;
+}
+
 function normalizeTrustedUrl(value, trustedOrigins, fallback = '') {
     try {
         const parsed = new URL(String(value || '').trim());
@@ -1174,10 +1252,12 @@ function isAllowedBrowserOrigin(origin) {
     if (!origin) return true; // server-to-server calls and same-origin clients
     try {
         const normalized = new URL(origin).origin.toLowerCase();
-        // Local Frontend/Key/Admin builds are valid callers even if the local
-        // backend inherited NODE_ENV=production. This exception applies only
-        // to browser CORS; trusted outbound server URLs keep their stricter list.
-        return TRUSTED_WEB_ORIGINS.has(normalized) || isLoopbackOrigin(normalized) || isPrivateDevelopmentOrigin(normalized);
+        // Dynamic Store Domains saved by the verified Admin are automatically
+        // trusted for CORS without needing Render ENV edits or redeploys.
+        return TRUSTED_WEB_ORIGINS.has(normalized) ||
+            getDynamicStoreOrigins().has(normalized) ||
+            isLoopbackOrigin(normalized) ||
+            isPrivateDevelopmentOrigin(normalized);
     } catch (e) { return false; }
 }
 
@@ -1223,12 +1303,14 @@ app.use((req, res, next) => {
 // Only the API server selected in Admin is allowed to process API work.
 // This also catches third-party postbacks that still arrive at the old Render
 // URL and transparently forwards them before any key can be issued there.
-installActiveApiRouting({
-    app,
-    getActiveApiUrl: async () => (await getLiveServerConfig()).activeApiKeyUrl,
-    normalizeActiveUrl: value => normalizeTrustedUrl(value, TRUSTED_API_ORIGINS, ''),
-    serviceOrigin: process.env.RENDER_EXTERNAL_URL || ''
-});
+if (IS_PRODUCTION) {
+    installActiveApiRouting({
+        app,
+        getActiveApiUrl: async () => (await getLiveServerConfig()).activeApiKeyUrl,
+        normalizeActiveUrl: value => normalizeTrustedUrl(value, TRUSTED_API_ORIGINS, ''),
+        serviceOrigin: process.env.RENDER_EXTERNAL_URL || ''
+    });
+}
 
 // ============================================================
 // RATE LIMITING (in-memory, per IP)
@@ -1549,8 +1631,66 @@ function getOnlineUserIds() {
     return Array.from(ids);
 }
 
-function getKeyOnlineBreakdown(key, sharedRecords = {}) {
+function buildKeyPresenceIndex(sharedRecords = {}) {
+    const now = Date.now();
+    const cutoff = now - ONLINE_WINDOW_MS;
+    const maxTs = now + 60000;
+    const byKey = new Map();
+
+    const mergeRecord = (sessionNode, p) => {
+        if (!p || p.online === false || (p.lastSeen || 0) <= cutoff || (p.lastSeen || 0) > maxTs) return;
+        const cleanKey = String(p.key || '').trim().toUpperCase();
+        if (!cleanKey) return;
+        let people = byKey.get(cleanKey);
+        if (!people) {
+            people = new Map();
+            byKey.set(cleanKey, people);
+        }
+        const isGoogle = p.authProvider === 'google' || !!p.email;
+        const identity = `device:${String(p.visitorId || sessionNode)}`;
+        const prev = people.get(identity);
+        if (!prev || Number(p.lastSeen) > prev.lastSeen) {
+            people.set(identity, {
+                type: isGoogle ? 'google' : 'guest',
+                email: isGoogle ? String(p.email || '') : '',
+                displayName: isGoogle ? String(p.displayName || '') : '',
+                lastSeen: p.lastSeen || 0
+            });
+        }
+    };
+
+    if (sharedRecords && typeof sharedRecords === 'object') {
+        for (const [sessionNode, p] of Object.entries(sharedRecords)) {
+            mergeRecord(sessionNode, p);
+        }
+    }
+    for (const [sessionNode, p] of presenceSessions.entries()) {
+        mergeRecord(sessionNode, p);
+    }
+
+    const result = new Map();
+    for (const [cleanKey, people] of byKey.entries()) {
+        const onlinePeople = Array.from(people.values());
+        result.set(cleanKey, {
+            onlineUsers: onlinePeople.length,
+            onlineGoogle: onlinePeople.filter(p => p.type === 'google').length,
+            onlineGuests: onlinePeople.filter(p => p.type === 'guest').length,
+            onlinePeople
+        });
+    }
+    return result;
+}
+
+function getKeyOnlineBreakdown(key, sharedRecords = {}, presenceIndex = null) {
     const cleanKey = String(key || '').trim().toUpperCase();
+    if (presenceIndex instanceof Map) {
+        return presenceIndex.get(cleanKey) || {
+            onlineUsers: 0,
+            onlineGoogle: 0,
+            onlineGuests: 0,
+            onlinePeople: []
+        };
+    }
     const cutoff = Date.now() - ONLINE_WINDOW_MS;
     const people = new Map();
     for (const [sessionNode, p] of Object.entries({ ...sharedRecords, ...Object.fromEntries(presenceSessions) })) {
@@ -1602,6 +1742,13 @@ const BAN_PROTECTED_PATHS = new Set([
     '/api/claim-key',
     '/api/claim-lootlabs-key',
     '/api/create-lootlabs-locker',
+    '/api/nmc-ads/start',
+    '/api/nmc-ads/start-renew',
+    '/api/nmc-ads/refresh',
+    '/api/nmc-ads/step1',
+    '/api/nmc-ads/step2',
+    '/api/nmc-ads/finish',
+    '/api/claim-nmc-key',
     '/api/claim-workink-key',
     '/api/create-workink-task',
     '/api/extend-key',
@@ -1712,6 +1859,7 @@ app.post('/api/heartbeat', rateLimit('verify'), async (req, res) => {
         }
         if (!wasOnline) bumpDashboardRevision();
     }
+    const cleanHeartbeatKey = key ? String(key).trim().toUpperCase() : '';
     const googleInfo = (email || displayName || googleUid) ? {
         email: email || '',
         displayName: displayName || '',
@@ -1720,7 +1868,7 @@ app.post('/api/heartbeat', rateLimit('verify'), async (req, res) => {
     markOnline(userId, ip, key, googleInfo);
     presenceSessions.set(`api:${sessionKey}`, {
         uid: googleUid || userId,
-        key: key ? String(key).trim().toUpperCase() : '',
+        key: cleanHeartbeatKey,
         email: email || '',
         displayName: displayName || '',
         authProvider: authProvider || (email ? 'google' : 'anonymous'),
@@ -1733,7 +1881,11 @@ app.post('/api/heartbeat', rateLimit('verify'), async (req, res) => {
         const record = presenceSessions.get(`api:${sessionKey}`);
         rtdb.ref('serverPresence/' + crypto.createHash('sha256').update(sessionKey).digest('hex')).set(record).catch(e => console.warn('[Presence] Shared heartbeat unavailable:', e.message));
     }
-    res.json({ success: true, onlineCount: getOnlineUserIds().length });
+    res.json({
+        success: true,
+        onlineCount: getOnlineUserIds().length,
+        clearCacheAt: getEffectiveClearCacheAt(ip, cleanHeartbeatKey)
+    });
 });
 
 async function verifyUserToken(req, required = true) {
@@ -2115,9 +2267,9 @@ app.get('/api/get-lootlabs-link', (req, res) => {
     res.json({ url: LOOTLABS_TARGET_LINK });
 });
 
-// Return target workink url for frontend to navigate to
-app.get('/api/get-workink-link', (req, res) => {
-    res.json({ url: WORKINK_TARGET_LINK });
+// Return target NMC Ads URL for frontend to navigate to
+app.get('/api/get-nmc-ads-link', (req, res) => {
+    res.json({ url: NMC_ADS_LIVE_URL });
 });
 
 // Public: provider key durations (hours) & status for the key page cards
@@ -2127,7 +2279,8 @@ app.get('/api/provider-config', (req, res) => {
         durations: {
             linkvertise: getProviderDurationHours('linkvertise'),
             lootlabs: getProviderDurationHours('lootlabs'),
-            workink: getProviderDurationHours('workink')
+            workink: getProviderDurationHours('workink'),
+            nmc_ads: getProviderDurationHours('workink')
         },
         providers: memorySettings.providerSettings
     });
@@ -2577,185 +2730,511 @@ app.post('/api/claim-lootlabs-key', rateLimit('lootlabsPost'), async (req, res) 
 // WORK.INK INTEGRATION
 // ============================================================
 
-// Create a Work.ink task for the current user
-app.post('/api/create-workink-task', async (req, res) => {
-    if (!WORKINK_API_TOKEN) {
-        return res.status(503).json({ success: false, error: 'Work.ink integration is not configured.' });
-    }
-    const { userId } = req.body;
-    if (!userId) {
-        return res.status(400).json({ success: false, error: "Missing userId." });
-    }
+// ============================================================
+// NMC ADS 3-STEP KEY SYSTEM (Anti-Bypass HMAC + Server Clock)
+// ============================================================
+function signNmcToken(prefix, parts) {
+    const body = [prefix, ...parts.map(v => String(v))].join('.');
+    const sig = crypto.createHmac('sha256', NMC_ADS_HMAC_SECRET).update(body).digest('hex').slice(0, 32);
+    return `${body}.${sig}`;
+}
 
-    const postbackValue = crypto.randomBytes(16).toString('hex');
-    const userIp = getClientIp(req);
-    const userCountry = await getCountry(userIp);
+function verifyNmcToken(token, expectedPrefix, expectedPartsCount) {
+    if (!token || typeof token !== 'string' || token.length > 256) return null;
+    const chunks = token.split('.');
+    if (chunks.length !== expectedPartsCount + 2) return null;
+    if (chunks[0] !== expectedPrefix) return null;
+    const sig = chunks[chunks.length - 1];
+    const body = chunks.slice(0, -1).join('.');
+    const expectedSig = crypto.createHmac('sha256', NMC_ADS_HMAC_SECRET).update(body).digest('hex').slice(0, 32);
+    if (!safeSecretEqual(sig, expectedSig)) return null;
+    return chunks.slice(1, -1);
+}
 
-    const pendingData = {
-        userId,
-        time: Date.now(),
-        redeemed: false,
-        ip: userIp,
-        country: userCountry
-    };
-    memoryWorkinkPending.set(postbackValue, pendingData);
-    if (rtdb) {
-        rtdb.ref(`workinkPending/${postbackValue}`).set(pendingData).catch(() => {});
-    }
+function hashUserAgent(req) {
+    return crypto.createHash('sha256').update(String(req.get('User-Agent') || 'unknown')).digest('hex').slice(0, 16);
+}
 
-    const requestedUrl = normalizeTrustedUrl(req.body && req.body.destinationUrl, TRUSTED_STORE_ORIGINS, '');
-    const localReturnUrl = normalizeTrustedUrl(req.body && req.body.localReturnUrl, TRUSTED_STORE_ORIGINS, '');
-
-    let targetBase = requestedUrl || `${FRONTEND_BASE_URL}/key.html`;
-    if (localReturnUrl && !targetBase.includes('localhost') && !targetBase.includes('127.0.0.1')) {
-        targetBase += (targetBase.includes('?') ? '&' : '?') + `local_return=${encodeURIComponent(localReturnUrl)}`;
-    }
-    const destinationUrl = `${targetBase}#workink_done=${postbackValue}`;
-
-    try {
-        const wiResponse = await fetch('https://api.work.ink/v1/links', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-                'Authorization': `Bearer ${WORKINK_API_TOKEN}`
-            },
-            body: JSON.stringify({
-                destination: destinationUrl,
-                title: 'Buy Roblox Key Verification',
-                postback: postbackValue
-            })
-        });
-
-        const wiData = await wiResponse.json().catch(() => ({}));
-        console.log("[Work.ink create-task]", wiResponse.status, JSON.stringify(wiData).slice(0, 300));
-
-        const taskUrl = wiData.url || wiData.link || wiData.short_url || (wiData.data && (wiData.data.url || wiData.data.link || wiData.data.short_url));
-
-        if (wiResponse.ok && taskUrl) {
-            return res.json({
-                success: true,
-                taskUrl: taskUrl,
-                postbackValue
-            });
-        }
-
-        // Fallback: use configured direct link or default
-        const directUrl = (WORKINK_TARGET_LINK && WORKINK_TARGET_LINK !== 'https://work.ink/') ? WORKINK_TARGET_LINK : `https://work.ink/`;
-        return res.json({
-            success: true,
-            taskUrl: directUrl,
-            postbackValue
-        });
-    } catch (err) {
-        console.error("Work.ink create error:", err.message);
-        const directUrl = (WORKINK_TARGET_LINK && WORKINK_TARGET_LINK !== 'https://work.ink/') ? WORKINK_TARGET_LINK : `https://work.ink/`;
-        return res.json({
-            success: true,
-            taskUrl: directUrl,
-            postbackValue
-        });
-    }
-});
-
-// Shared: process a verified Work.ink postback and issue the key.
-async function redeemWorkinkPostback(postbackValue, req) {
-    let pending = memoryWorkinkPending.get(postbackValue);
-    let matchedDocId = postbackValue;
-
+async function loadNmcSession(sessionId) {
+    if (!sessionId) return null;
+    let pending = memoryWorkinkPending.get(sessionId);
     if (!pending && rtdb) {
         try {
-            const snap = await rtdb.ref(`workinkPending/${postbackValue}`).once('value');
+            const snap = await rtdb.ref(`nmcAdsPending/${sessionId}`).once('value');
             if (snap.exists()) {
                 pending = snap.val();
-                matchedDocId = postbackValue;
+                if (pending) memoryWorkinkPending.set(sessionId, pending);
             }
         } catch (e) {}
     }
-
-    if (!pending) {
-        return { status: 404, message: "Unknown postbackValue" };
-    }
-    if (pending.redeemed) {
-        return { status: 200, message: "ALREADY_REDEEMED" };
-    }
-
-    const userId = pending.userId;
-    if (!userId) {
-        return { status: 400, message: "Missing userId in pending entry" };
-    }
-
-    pending.redeemed = true;
-    memoryWorkinkPending.set(matchedDocId, pending);
-    if (rtdb) {
-        rtdb.ref(`workinkPending/${matchedDocId}`).update({ redeemed: true, redeemedAt: Date.now() }).catch(() => {});
-    }
-
-    const issued = await issueWorkinkKey(userId, matchedDocId, req, pending);
-    console.log(`[Work.ink Postback] Key issued ${issued.key} for user ${userId}`);
-    return { status: 200, message: "OK", key: issued.key, expiresAt: issued.expiresAt, userId };
+    return pending || null;
 }
 
-// Work.ink Postback - Work.ink server sends GET/POST request here when user completes tasks.
-app.all('/api/workink-postback', async (req, res) => {
-    const params = { ...req.query, ...(req.body || {}) };
-    console.log(`[Work.ink Postback RECEIVED] paramKeys=${Object.keys(params).join(',')} ip=${getClientIp(req)}`);
+function saveNmcSession(sessionId, sessionData) {
+    memoryWorkinkPending.set(sessionId, sessionData);
+    if (rtdb) {
+        rtdb.ref(`nmcAdsPending/${sessionId}`).set(sessionData).catch(() => {});
+    }
+}
 
-    const postbackValue = params.postbackValue ||
-                          params.postback ||
-                          params.unique_id ||
-                          params.uniqueId ||
-                          params.id ||
-                          params.token ||
-                          params.tx_id ||
-                          params.pbv;
-    const { secret } = params;
-
-    if (!postbackValue) {
-        console.warn('[Work.ink Postback] No postbackValue in request.');
-        return res.status(400).send("Missing postbackValue");
+// 1. Start a signed NMC Ads session from Key Gateway
+app.post('/api/nmc-ads/start', rateLimit('lootlabsPost'), async (req, res) => {
+    const { userId, destinationUrl, localReturnUrl, isLocal } = req.body || {};
+    if (!userId || typeof userId !== 'string' || userId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(userId)) {
+        return res.status(400).json({ success: false, error: 'Missing or invalid userId.' });
     }
 
-    if (!WORKINK_POSTBACK_SECRET) {
-        console.error('[Work.ink Postback] WORKINK_POSTBACK_SECRET is not configured.');
-        return res.status(503).send('Postback verification is not configured');
-    }
-    if (!safeSecretEqual(secret, WORKINK_POSTBACK_SECRET)) {
-        console.warn('[Work.ink Postback] Rejected unsigned or invalid callback.');
-        return res.status(403).send('Invalid secret');
-    }
+    const now = Date.now();
+    const sessionId = crypto.randomBytes(16).toString('hex');
+    const userIp = getClientIp(req);
+    const userCountry = await getCountry(userIp);
+    const uaHash = hashUserAgent(req);
 
+    const resolveReturnUrl = (candidate) => {
+        if (!candidate) return '';
+        try {
+            const u = new URL(String(candidate).trim());
+            if (u.username || u.password) return '';
+            const origin = u.origin.toLowerCase();
+            if (TRUSTED_STORE_ORIGINS.has(origin) || getDynamicStoreOrigins().has(origin) || isLoopbackOrigin(origin) || isPrivateDevelopmentOrigin(origin)) {
+                u.hash = '';
+                return u.toString();
+            }
+        } catch (e) {}
+        return '';
+    };
+
+    const returnBase = resolveReturnUrl(localReturnUrl) || resolveReturnUrl(destinationUrl) || `${FRONTEND_BASE_URL}/`;
+    const callerOrigin = String(req.get('Origin') || '').toLowerCase();
+    const useLocalAds = Boolean(isLocal) || isLoopbackOrigin(callerOrigin) || isLoopbackOrigin(returnBase);
+    const adsBase = (useLocalAds ? NMC_ADS_LOCAL_URL : NMC_ADS_LIVE_URL).replace(/\/+$/, '');
+
+    const sessionData = {
+        sessionId,
+        userId,
+        startedAt: now,
+        step1At: 0,
+        step2At: 0,
+        finishedAt: 0,
+        claimExpiresAt: 0,
+        claimCode: '',
+        redeemed: false,
+        ip: userIp,
+        country: userCountry,
+        uaHash,
+        returnBase
+    };
+    saveNmcSession(sessionId, sessionData);
+
+    const sessionToken = signNmcToken('nmc1', [sessionId, userId, now, crypto.randomBytes(4).toString('hex')]);
+    const taskUrl = `${adsBase}/?session=${encodeURIComponent(sessionToken)}`;
+
+    return res.json({
+        success: true,
+        sessionId,
+        sessionToken,
+        step1Seconds: NMC_ADS_STEP1_SECS,
+        step2Seconds: NMC_ADS_STEP2_SECS,
+        step3Seconds: NMC_ADS_STEP3_SECS,
+        taskUrl
+    });
+});
+
+// 1a. Check if direct visitor already has an active unexpired NMC Ads key + return 10% renew eligibility
+app.post('/api/nmc-ads/my-key', rateLimit('lootlabsPost'), async (req, res) => {
     try {
-        const result = await redeemWorkinkPostback(postbackValue, req);
-        return res.status(result.status).send(result.message);
+        if (memoryKeys.size === 0) await loadKeysFromStorage();
+        const { sessionId, key } = req.body || {};
+        const reqIp = normalizeIp(getClientIp(req));
+        const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+        const cleanHintKey = typeof key === 'string' ? key.trim().toUpperCase() : '';
+        const now = Date.now();
+
+        let matchedBySession = null;
+        let matchedByIp = null;
+
+        for (const candidate of memoryKeys.values()) {
+            if (!candidate || isKeyBlocked(candidate)) continue;
+            const exp = Number(candidate.expiresAt || 0);
+            if (!exp || exp <= now) continue;
+            const isNmc = candidate.provider === 'nmc_ads' || candidate.provider === 'workink';
+            if (!isNmc) continue;
+
+            if (cleanSessionId && candidate.workinkPostback && String(candidate.workinkPostback) === cleanSessionId) {
+                if (!matchedBySession || exp > Number(matchedBySession.expiresAt || 0)) {
+                    matchedBySession = candidate;
+                }
+            } else if (
+                (cleanHintKey && candidate.key === cleanHintKey && reqIp && reqIp !== 'unknown' && normalizeIp(candidate.ip) === reqIp) ||
+                (reqIp && reqIp !== 'unknown' && normalizeIp(candidate.ip) === reqIp)
+            ) {
+                if (!matchedByIp || exp > Number(matchedByIp.expiresAt || 0)) {
+                    matchedByIp = candidate;
+                }
+            }
+        }
+
+        const activeKey = matchedBySession || matchedByIp;
+        if (!activeKey) {
+            return res.json({ success: true, hasActiveKey: false });
+        }
+
+        const defaultDurationMs = getProviderDurationMs('workink');
+        const createdAt = Number(activeKey.createdAt) || Math.max(0, Number(activeKey.expiresAt) - defaultDurationMs);
+        const totalDurationMs = Math.max(60000, Number(activeKey.expiresAt) - createdAt);
+        const remainingMs = Math.max(0, Number(activeKey.expiresAt) - now);
+        const renewThresholdMs = Math.floor(totalDurationMs * 0.10);
+        const canRenew = remainingMs <= renewThresholdMs;
+        const renewToken = signNmcToken('rnw', [
+            activeKey.key,
+            String(activeKey.userId || ''),
+            String(activeKey.expiresAt),
+            String(totalDurationMs)
+        ]);
+
+        return res.json({
+            success: true,
+            hasActiveKey: true,
+            key: activeKey.key,
+            createdAt,
+            expiresAt: Number(activeKey.expiresAt),
+            totalDurationMs,
+            remainingMs,
+            renewThresholdMs,
+            canRenew,
+            renewToken,
+            serverNow: now
+        });
     } catch (err) {
-        console.error("Work.ink postback error:", err);
-        return res.status(500).send("Server error");
+        console.error('[NMC Ads my-key Error]:', err);
+        return res.status(500).json({ success: false, error: 'Failed to check active key status.' });
     }
 });
 
-// DEV ONLY: simulate a Work.ink postback for local testing.
-app.post('/api/dev/simulate-workink-complete', async (req, res) => {
-    const isCloudHost = !!(process.env.RENDER || process.env.RENDER_EXTERNAL_URL || process.env.DYNO || process.env.NODE_ENV === 'production');
-    const isDev = process.env.ENABLE_LOCAL_KEY_GEN === 'true' && !isCloudHost;
-    if (!isDev) {
-        return res.status(404).json({ success: false, error: "Endpoint not available." });
-    }
-
-    const { postbackValue } = req.body;
-    if (!postbackValue || typeof postbackValue !== 'string') {
-        return res.status(400).json({ success: false, error: "Missing postbackValue." });
-    }
-
+// 1aa. Start a secure 3-step renewal session ONLY when remaining key time <= 10%
+app.post('/api/nmc-ads/start-renew', rateLimit('lootlabsPost'), async (req, res) => {
     try {
-        const result = await redeemWorkinkPostback(postbackValue, req);
-        return res.status(result.status).json({ success: result.status === 200, message: result.message, key: result.key, expiresAt: result.expiresAt });
+        const { renewToken } = req.body || {};
+        const parts = verifyNmcToken(renewToken, 'rnw', 4);
+        if (!parts) {
+            return res.status(403).json({ success: false, error: 'Invalid or tampered renewal token.' });
+        }
+
+        const [keyStr, tokenUserId, expectedExpStr, tokenDurStr] = parts;
+        const keyData = memoryKeys.get(keyStr) || await getKeyFromStorage(keyStr);
+        const now = Date.now();
+        if (!keyData || isKeyBlocked(keyData)) {
+            return res.status(404).json({ success: false, error: 'Key not found or blocked.' });
+        }
+        if (Number(keyData.expiresAt || 0) <= now) {
+            return res.status(403).json({ success: false, expired: true, error: 'Key has already expired. Please generate a new key from Key Gateway.' });
+        }
+        if (String(keyData.expiresAt) !== expectedExpStr) {
+            return res.status(403).json({ success: false, error: 'Key was already renewed. Please refresh.' });
+        }
+
+        const defaultDurationMs = getProviderDurationMs('workink');
+        const createdAt = Number(keyData.createdAt) || Math.max(0, Number(keyData.expiresAt) - defaultDurationMs);
+        const totalDurationMs = Math.max(60000, Number(tokenDurStr) || (Number(keyData.expiresAt) - createdAt));
+        const remainingMs = Math.max(0, Number(keyData.expiresAt) - now);
+        const renewThresholdMs = Math.floor(totalDurationMs * 0.10);
+
+        if (remainingMs > renewThresholdMs + 2000) {
+            return res.status(403).json({
+                success: false,
+                error: 'Renew unlocks only when 10% or less time remains on your key.'
+            });
+        }
+
+        const sessionId = crypto.randomBytes(16).toString('hex');
+        const userId = tokenUserId || keyData.userId || `renew_${keyStr}`;
+        const userIp = getClientIp(req);
+        const userCountry = await getCountry(userIp);
+        const uaHash = hashUserAgent(req);
+
+        const sessionData = {
+            sessionId,
+            userId,
+            startedAt: now,
+            step1At: 0,
+            step2At: 0,
+            finishedAt: 0,
+            claimExpiresAt: 0,
+            claimCode: '',
+            redeemed: false,
+            renewKey: keyStr,
+            renewExpectedExpiresAt: Number(keyData.expiresAt),
+            renewTotalDurationMs: totalDurationMs,
+            ip: userIp,
+            country: userCountry,
+            uaHash,
+            returnBase: `${FRONTEND_BASE_URL}/`
+        };
+        saveNmcSession(sessionId, sessionData);
+
+        const sessionToken = signNmcToken('nmc1', [sessionId, userId, now, crypto.randomBytes(4).toString('hex')]);
+        return res.json({
+            success: true,
+            renewing: true,
+            key: keyStr,
+            sessionId,
+            sessionToken,
+            step1Seconds: NMC_ADS_STEP1_SECS,
+            step2Seconds: NMC_ADS_STEP2_SECS,
+            step3Seconds: NMC_ADS_STEP3_SECS
+        });
     } catch (err) {
-        return res.status(500).json({ success: false, error: err.message });
+        console.error('[NMC Ads start-renew Error]:', err);
+        return res.status(500).json({ success: false, error: 'Failed to start key renewal session.' });
     }
 });
 
-// Helper: issue a fresh Work.ink key for a user
+// 1b. Refresh / auto-renew an expired or server-restarted unredeemed session on F5 reload
+app.post('/api/nmc-ads/refresh', rateLimit('lootlabsPost'), async (req, res) => {
+    const { sessionToken, isLocal } = req.body || {};
+    const parts = verifyNmcToken(sessionToken, 'nmc1', 4);
+    if (!parts) {
+        return res.status(403).json({ success: false, error: 'Invalid session token. Please restart from Key Gateway.' });
+    }
+    const [oldSessionId, tokenUserId] = parts;
+    const existing = await loadNmcSession(oldSessionId);
+    const now = Date.now();
+
+    if (existing && existing.redeemed) {
+        return res.status(403).json({ success: false, redeemed: true, error: 'This verification session has already been claimed.' });
+    }
+    if (existing && existing.uaHash && existing.uaHash !== hashUserAgent(req)) {
+        return res.status(403).json({ success: false, error: 'Browser mismatch detected.' });
+    }
+
+    // If session is still alive & unredeemed, keep it; otherwise mint a fresh timed session for the verified UID
+    if (existing && existing.userId === tokenUserId && (now - Number(existing.startedAt)) <= NMC_ADS_SESSION_TTL_MS) {
+        return res.json({
+            success: true,
+            renewed: false,
+            sessionId: oldSessionId,
+            sessionToken,
+            step1Seconds: NMC_ADS_STEP1_SECS,
+            step2Seconds: NMC_ADS_STEP2_SECS,
+            step3Seconds: NMC_ADS_STEP3_SECS
+        });
+    }
+
+    const newSessionId = crypto.randomBytes(16).toString('hex');
+    const userIp = getClientIp(req);
+    const userCountry = (existing && existing.country) || await getCountry(userIp);
+    const callerOrigin = String(req.get('Origin') || '').toLowerCase();
+    const fallbackReturn = (isLocal || isLoopbackOrigin(callerOrigin))
+        ? 'http://localhost:5000/'
+        : `${FRONTEND_BASE_URL}/`;
+    const returnBase = (existing && existing.returnBase) || fallbackReturn;
+
+    const sessionData = {
+        sessionId: newSessionId,
+        userId: tokenUserId,
+        startedAt: now,
+        step1At: 0,
+        step2At: 0,
+        finishedAt: 0,
+        claimExpiresAt: 0,
+        claimCode: '',
+        redeemed: false,
+        renewKey: (existing && existing.renewKey) || '',
+        renewExpectedExpiresAt: Number((existing && existing.renewExpectedExpiresAt) || 0),
+        renewTotalDurationMs: Number((existing && existing.renewTotalDurationMs) || 0),
+        ip: userIp,
+        country: userCountry,
+        uaHash: hashUserAgent(req),
+        returnBase
+    };
+    saveNmcSession(newSessionId, sessionData);
+
+    const newSessionToken = signNmcToken('nmc1', [newSessionId, tokenUserId, now, crypto.randomBytes(4).toString('hex')]);
+    return res.json({
+        success: true,
+        renewed: true,
+        sessionId: newSessionId,
+        sessionToken: newSessionToken,
+        step1Seconds: NMC_ADS_STEP1_SECS,
+        step2Seconds: NMC_ADS_STEP2_SECS,
+        step3Seconds: NMC_ADS_STEP3_SECS
+    });
+});
+
+// 2. Verify Step 1 elapsed time (>= 15s server time)
+app.post('/api/nmc-ads/step1', rateLimit('lootlabsPost'), async (req, res) => {
+    const { sessionToken } = req.body || {};
+    const parts = verifyNmcToken(sessionToken, 'nmc1', 4);
+    if (!parts) {
+        return res.status(403).json({ success: false, error: 'Invalid or tampered session token.' });
+    }
+    const [sessionId, tokenUserId] = parts;
+    const session = await loadNmcSession(sessionId);
+    const now = Date.now();
+
+    if (!session || session.userId !== tokenUserId) {
+        return res.status(404).json({ success: false, expired: true, error: 'Verification session not found or expired.' });
+    }
+    if (session.redeemed || now - Number(session.startedAt) > NMC_ADS_SESSION_TTL_MS) {
+        return res.status(403).json({ success: false, expired: !session.redeemed, redeemed: Boolean(session.redeemed), error: 'Session expired. Please restart from Key Gateway.' });
+    }
+    if (session.uaHash && session.uaHash !== hashUserAgent(req)) {
+        return res.status(403).json({ success: false, error: 'Browser mismatch detected.' });
+    }
+
+    const requiredMs = NMC_ADS_STEP1_SECS * 1000;
+    const elapsedMs = now - Number(session.startedAt);
+    if (elapsedMs < requiredMs - 500) {
+        const waitSeconds = Math.max(1, Math.ceil((requiredMs - elapsedMs) / 1000));
+        return res.status(403).json({
+            success: false,
+            waitSeconds,
+            error: `Timer bypass blocked. Please wait ${waitSeconds}s before Step 2.`
+        });
+    }
+
+    if (!session.step1At) {
+        session.step1At = now;
+        saveNmcSession(sessionId, session);
+    }
+    const step1Token = signNmcToken('s1', [sessionId, session.userId, session.step1At]);
+    return res.json({ success: true, step1Token, step2Seconds: NMC_ADS_STEP2_SECS });
+});
+
+// 3. Verify Step 2 elapsed time (>= 15s after Step 1)
+app.post('/api/nmc-ads/step2', rateLimit('lootlabsPost'), async (req, res) => {
+    const { sessionToken, step1Token } = req.body || {};
+    const sParts = verifyNmcToken(sessionToken, 'nmc1', 4);
+    const st1Parts = verifyNmcToken(step1Token, 's1', 3);
+    if (!sParts || !st1Parts || sParts[0] !== st1Parts[0] || sParts[1] !== st1Parts[1]) {
+        return res.status(403).json({ success: false, error: 'Invalid Step 1 verification token.' });
+    }
+
+    const sessionId = sParts[0];
+    const session = await loadNmcSession(sessionId);
+    const now = Date.now();
+
+    if (!session || session.userId !== sParts[1] || !session.step1At) {
+        return res.status(404).json({ success: false, expired: true, error: 'Step 1 not completed on server.' });
+    }
+    if (session.redeemed || now - Number(session.startedAt) > NMC_ADS_SESSION_TTL_MS) {
+        return res.status(403).json({ success: false, expired: !session.redeemed, redeemed: Boolean(session.redeemed), error: 'Session expired. Please restart from Key Gateway.' });
+    }
+    if (session.uaHash && session.uaHash !== hashUserAgent(req)) {
+        return res.status(403).json({ success: false, error: 'Browser mismatch detected.' });
+    }
+
+    const requiredMs = NMC_ADS_STEP2_SECS * 1000;
+    const elapsedMs = now - Number(session.step1At);
+    if (elapsedMs < requiredMs - 500) {
+        const waitSeconds = Math.max(1, Math.ceil((requiredMs - elapsedMs) / 1000));
+        return res.status(403).json({
+            success: false,
+            waitSeconds,
+            error: `Timer bypass blocked. Please wait ${waitSeconds}s before Step 3.`
+        });
+    }
+
+    if (!session.step2At) {
+        session.step2At = now;
+        saveNmcSession(sessionId, session);
+    }
+    const step2Token = signNmcToken('s2', [sessionId, session.userId, session.step2At]);
+    return res.json({ success: true, step2Token, step3Seconds: NMC_ADS_STEP3_SECS });
+});
+
+// 4. Step 3 Get Key (enforces 15s wait after Step 2) -> issue single-use signed claimCode
+app.post('/api/nmc-ads/finish', rateLimit('lootlabsPost'), async (req, res) => {
+    const { sessionToken, step1Token, step2Token } = req.body || {};
+    const sParts = verifyNmcToken(sessionToken, 'nmc1', 4);
+    const st1Parts = verifyNmcToken(step1Token, 's1', 3);
+    const st2Parts = verifyNmcToken(step2Token, 's2', 3);
+    if (!sParts || !st1Parts || !st2Parts || sParts[0] !== st1Parts[0] || sParts[0] !== st2Parts[0]) {
+        return res.status(403).json({ success: false, error: 'Invalid verification chain.' });
+    }
+
+    const sessionId = sParts[0];
+    const session = await loadNmcSession(sessionId);
+    const now = Date.now();
+
+    if (!session || session.userId !== sParts[1] || !session.step1At || !session.step2At) {
+        return res.status(403).json({ success: false, expired: !session, error: 'Verification steps incomplete.' });
+    }
+    if (session.redeemed || now - Number(session.startedAt) > NMC_ADS_SESSION_TTL_MS) {
+        return res.status(403).json({ success: false, expired: !session.redeemed, redeemed: Boolean(session.redeemed), error: 'Session already used or expired.' });
+    }
+    if (session.uaHash && session.uaHash !== hashUserAgent(req)) {
+        return res.status(403).json({ success: false, error: 'Browser mismatch detected.' });
+    }
+
+    const requiredStep3Ms = NMC_ADS_STEP3_SECS * 1000;
+    const elapsedStep3Ms = now - Number(session.step2At);
+    if (elapsedStep3Ms < requiredStep3Ms - 500) {
+        const waitSeconds = Math.max(1, Math.ceil((requiredStep3Ms - elapsedStep3Ms) / 1000));
+        return res.status(403).json({
+            success: false,
+            waitSeconds,
+            error: `Timer bypass blocked. Please wait ${waitSeconds}s to unlock Get Key.`
+        });
+    }
+
+    if (session.renewKey) {
+        const keyData = memoryKeys.get(session.renewKey) || await getKeyFromStorage(session.renewKey);
+        if (!keyData || isKeyBlocked(keyData)) {
+            return res.status(404).json({ success: false, error: 'Key not found or blocked.' });
+        }
+        if (Number(keyData.expiresAt) !== Number(session.renewExpectedExpiresAt)) {
+            return res.status(403).json({ success: false, error: 'Key has already been renewed.' });
+        }
+        const totalDur = Number(session.renewTotalDurationMs) || getProviderDurationMs('workink');
+        const remainingAtStart = Number(session.renewExpectedExpiresAt) - Number(session.startedAt);
+        if (remainingAtStart > Math.floor(totalDur * 0.10) + 5000) {
+            return res.status(403).json({ success: false, error: 'Renew threshold (<= 10%) was not met.' });
+        }
+
+        session.finishedAt = now;
+        session.redeemed = true;
+        session.redeemedAt = now;
+        saveNmcSession(sessionId, session);
+
+        const addedDurationMs = getProviderDurationMs('workink');
+        keyData.createdAt = now;
+        keyData.expiresAt = now + addedDurationMs;
+        keyData.provider = 'nmc_ads';
+        keyData.workinkPostback = sessionId;
+        keyData.note = keyData.note || 'Renewed via NMC Ads';
+        await saveKeyToStorage(keyData.key, keyData);
+        bumpDashboardRevision();
+
+        console.log(`[Key Renewed] ${keyData.key} extended by NMC Ads until ${new Date(keyData.expiresAt).toISOString()}`);
+        return res.json({
+            success: true,
+            renewed: true,
+            key: keyData.key,
+            createdAt: keyData.createdAt,
+            expiresAt: keyData.expiresAt,
+            totalDurationMs: addedDurationMs,
+            remainingMs: addedDurationMs,
+            sessionId,
+            serverNow: now
+        });
+    }
+
+    const claimCode = session.claimCode && now <= Number(session.claimExpiresAt)
+        ? session.claimCode
+        : signNmcToken('clm', [sessionId, session.userId, now, crypto.randomBytes(6).toString('hex')]);
+
+    session.finishedAt = session.finishedAt || now;
+    session.claimCode = claimCode;
+    session.claimExpiresAt = now + NMC_ADS_CLAIM_TTL_MS;
+    saveNmcSession(sessionId, session);
+
+    const sepBase = session.returnBase || `${FRONTEND_BASE_URL}/`;
+    const redirectUrl = `${sepBase}#nmc_done=${encodeURIComponent(claimCode)}`;
+    return res.json({ success: true, claimCode, redirectUrl, sessionId });
+});
+
+// Helper: issue a fresh NMC Ads key for a user
 async function issueWorkinkKey(userId, postbackValue, req, pending = null) {
     const keyString = [1, 2, 3].map(() => crypto.randomBytes(2).toString('hex').toUpperCase()).join('-');
     const now = Date.now();
@@ -2770,17 +3249,16 @@ async function issueWorkinkKey(userId, postbackValue, req, pending = null) {
         createdAt: now,
         expiresAt: expiresAt,
         revoked: false,
-        provider: 'workink',
-        providerUsage: { workink: now },
+        provider: 'nmc_ads',
+        providerUsage: { workink: now, nmc_ads: now },
         ip: ip,
         country: country,
         maxUsers: 1,
         usedUsers: 1,
         usedBy: [userId],
-        note: 'Generated via Work.ink',
+        note: 'Generated via NMC Ads',
         workinkPostback: postbackValue || null
     };
-    // Save to RAM + RTDB + Firestore
     await saveKeyToStorage(keyString, newKeyDoc);
 
     const claimDoc = {
@@ -2792,74 +3270,53 @@ async function issueWorkinkKey(userId, postbackValue, req, pending = null) {
         rtdb.ref(`workinkClaimed/${userId}`).set(claimDoc).catch(() => {});
     }
     memoryWorkinkPending.set(`__claimed_${userId}`, { key: keyString, expiresAt, time: now });
-    console.log(`[Key Issued] ${keyString} for ${userId} via Work.ink`);
+    console.log(`[Key Issued] ${keyString} for ${userId} via NMC Ads`);
     return { key: keyString, expiresAt };
 }
 
-// Frontend polls / claims a Work.ink-issued key after being redirected back
-app.post('/api/claim-workink-key', rateLimit('lootlabsPost'), async (req, res) => {
-    const { userId, postbackValue } = req.body;
-    if (!userId) {
-        return res.status(400).json({ success: false, error: "Missing userId." });
+// 5. Key Gateway claims key using one-time claimCode from Step 3
+async function handleClaimNmcKey(req, res) {
+    const { userId, claimCode, postbackValue } = req.body || {};
+    const code = claimCode || postbackValue;
+    if (!userId || typeof userId !== 'string' || userId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(userId)) {
+        return res.status(400).json({ success: false, error: 'Missing or invalid userId.' });
     }
-
-    if (typeof userId !== 'string' || userId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(userId)) {
-        return res.status(400).json({ success: false, error: "Invalid userId format." });
+    const parts = verifyNmcToken(code, 'clm', 4);
+    if (!parts) {
+        return res.status(403).json({ success: false, error: 'Invalid or tampered NMC Ads claim code.' });
     }
-    if (!postbackValue || typeof postbackValue !== 'string' || postbackValue.length > 128) {
-        return res.status(400).json({ success: false, error: "Missing or invalid postbackValue." });
+    const [sessionId, claimUserId] = parts;
+    if (claimUserId !== userId) {
+        return res.status(403).json({ success: false, error: 'Claim code belongs to another user session.' });
     }
 
     try {
-        // 1. Already issued via server postback? Scan memory keys
-        for (const [k, v] of memoryKeys.entries()) {
-            if (v.userId === userId && v.workinkPostback === postbackValue && v.expiresAt > Date.now()) {
-                return res.json({ success: true, key: k, expiresAt: v.expiresAt });
-            }
+        const session = await loadNmcSession(sessionId);
+        const now = Date.now();
+        if (!session || session.userId !== userId || !session.step1At || !session.step2At) {
+            return res.status(403).json({ success: false, error: 'Verification steps not completed on server.' });
+        }
+        if (session.redeemed) {
+            return res.status(403).json({ success: false, error: 'This NMC Ads claim code has already been redeemed.' });
+        }
+        if (!session.claimCode || !safeSecretEqual(session.claimCode, code) || now > Number(session.claimExpiresAt)) {
+            return res.status(403).json({ success: false, error: 'Claim code expired. Please verify again.' });
         }
 
-        // 2. Check RTDB workinkPending node for this postbackValue
-        if (rtdb) {
-            try {
-                const pSnap = await rtdb.ref(`workinkPending/${postbackValue}`).once('value');
-                if (pSnap.exists()) {
-                    const data = pSnap.val();
-                    if (data && data.redeemed && data.key && data.expiresAt > Date.now()) {
-                        return res.json({ success: true, key: data.key, expiresAt: data.expiresAt });
-                    }
-                }
-            } catch (e) {}
-        }
+        session.redeemed = true;
+        session.redeemedAt = now;
+        saveNmcSession(sessionId, session);
 
-        // 3. Verify with Work.ink Key System API:
-        // When Work.ink redirects to key.html#token={TOKEN}, postbackValue is the token.
-        // Check validity with Work.ink: GET https://work.ink/_api/v2/token/isValid/{token}?deleteToken=1
-        if (postbackValue) {
-            try {
-                const wiRes = await fetch(`https://work.ink/_api/v2/token/isValid/${encodeURIComponent(postbackValue)}?deleteToken=1`);
-                const wiData = await wiRes.json().catch(() => ({}));
-                console.log(`[Work.ink Token Check] ${postbackValue} ->`, wiData);
-
-                if (wiData && wiData.valid === true) {
-                    const issued = await issueWorkinkKey(userId, postbackValue, req);
-                    console.log(`[Work.ink Key Issued] ${issued.key} for ${userId} via verified Work.ink token`);
-                    return res.json({ success: true, key: issued.key, expiresAt: issued.expiresAt });
-                }
-            } catch (err) {
-                console.warn("[Work.ink Token Check Error]:", err.message);
-            }
-        }
-
-        // 4. Not verified yet and no valid key found
-        return res.status(404).json({
-            success: false,
-            error: "No Work.ink key found yet. Please complete all tasks and try again."
-        });
+        const issued = await issueWorkinkKey(userId, sessionId, req, session);
+        return res.json({ success: true, key: issued.key, expiresAt: issued.expiresAt });
     } catch (err) {
-        console.error("Work.ink claim error:", err);
-        return res.status(500).json({ success: false, error: "Server error: " + err.message });
+        console.error('[NMC Ads Claim Error]:', err);
+        return res.status(500).json({ success: false, error: 'Internal server error while issuing key.' });
     }
-});
+}
+
+app.post('/api/claim-nmc-key', rateLimit('lootlabsPost'), handleClaimNmcKey);
+app.post('/api/claim-workink-key', rateLimit('lootlabsPost'), handleClaimNmcKey);
 
 // Browser GET helper for verify-key
 app.get('/api/verify-key', (req, res) => {
@@ -3624,7 +4081,7 @@ async function getSharedPresence() {
     return snapshot;
 }
 
-function enrichKeyForAdmin(k, now, sharedKeyPresence) {
+function enrichKeyForAdmin(k, now, sharedKeyPresence, presenceIndex = null) {
     const provider = k.provider || (k.linkvertiseHash ? 'linkvertise' : (k.lootlabsPostback || k.lootlabsLocal ? 'lootlabs' : (k.workinkPostback ? 'workink' : (k.adminCreated ? 'admin' : 'unknown'))));
     const isLifetime = !k.expiresAt || k.expiresAt === 0;
     const expired = !isLifetime && k.expiresAt <= now;
@@ -3638,7 +4095,7 @@ function enrichKeyForAdmin(k, now, sharedKeyPresence) {
         isUserOnline(k.ip) || 
         (Array.isArray(k.usedBy) && k.usedBy.some(u => isUserOnline(u)));
     const online = !expired && !isKeyBlocked(k) && !ipBanned && isOnlineKey;
-    const onlineBreakdown = getKeyOnlineBreakdown(k.key, sharedKeyPresence);
+    const onlineBreakdown = getKeyOnlineBreakdown(k.key, sharedKeyPresence, presenceIndex);
     const described = describeKeyBan(k);
     return {
         key: k.key,
@@ -3849,10 +4306,11 @@ app.get('/api/admin/dashboard-snapshot', verifyAdmin, rateLimit('admin'), async 
 
         const now = Date.now();
         const sharedKeyPresence = await getSharedPresence();
+        const presenceIndex = buildKeyPresenceIndex(sharedKeyPresence);
         const stats = await computeDashboardStats(now, sharedKeyPresence);
 
         const keys = Array.from(memoryKeys.values());
-        const enriched = keys.map(k => enrichKeyForAdmin(k, now, sharedKeyPresence));
+        const enriched = keys.map(k => enrichKeyForAdmin(k, now, sharedKeyPresence, presenceIndex));
         enriched.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
         res.set('ETag', `"${currentRevStr}"`);
@@ -3874,9 +4332,10 @@ app.get('/api/admin/dashboard-presence', verifyAdmin, rateLimit('admin'), async 
     try {
         const now = Date.now();
         const sharedPresence = await getSharedPresence();
+        const presenceIndex = buildKeyPresenceIndex(sharedPresence);
         const keys = [];
         for (const keyData of memoryKeys.values()) {
-            const breakdown = getKeyOnlineBreakdown(keyData.key, sharedPresence);
+            const breakdown = getKeyOnlineBreakdown(keyData.key, sharedPresence, presenceIndex);
             const online = breakdown.onlineUsers > 0 || isKeyOnline(keyData.key) ||
                 isUserOnline(keyData.userId) || isUserOnline(keyData.googleUid) ||
                 isUserOnline(keyData.googleEmail) || isUserOnline(keyData.email);
@@ -4128,6 +4587,55 @@ app.post('/api/admin/ban-ip', verifyAdmin, rateLimit('admin'), async (req, res) 
         res.json({ success: true, ban });
     } catch (e) {
         res.status(500).json({ error: e.message });
+    }
+});
+
+// Remote clear-cache push (all users or single user by IP / key) — preserves key login
+app.post('/api/admin/clear-user-cache', verifyAdmin, rateLimit('admin'), async (req, res) => {
+    try {
+        const { scope, ip, key } = req.body || {};
+        const now = Date.now();
+
+        if (scope === 'all') {
+            globalClearCacheAt = now;
+            if (rtdb) {
+                rtdb.ref('adminClearCache/globalAt').set(now).catch(() => {});
+            }
+            console.log(`[Admin Clear Cache] Global cache clear triggered by ${req.adminEmail}`);
+            return res.json({ success: true, scope: 'all', clearCacheAt: now });
+        }
+
+        const normIp = ip ? normalizeIp(ip) : '';
+        const cleanKey = key ? String(key).trim().toUpperCase() : '';
+        if ((!normIp || normIp === '-' || normIp === 'unknown') && !cleanKey) {
+            return res.status(400).json({ success: false, error: 'Valid IP address or key is required.' });
+        }
+
+        if (normIp && normIp !== '-' && normIp !== 'unknown') {
+            ipClearCacheMap.set(normIp, now);
+            if (rtdb) {
+                const ipHash = crypto.createHash('sha256').update(normIp).digest('hex');
+                rtdb.ref(`adminClearCache/ips/${ipHash}`).set({ ip: normIp, at: now }).catch(() => {});
+            }
+        }
+        if (cleanKey) {
+            keyClearCacheMap.set(cleanKey, now);
+            if (rtdb) {
+                const safeKey = cleanKey.replace(/[^A-Z0-9_-]/g, '_');
+                rtdb.ref(`adminClearCache/keys/${safeKey}`).set({ key: cleanKey, at: now }).catch(() => {});
+            }
+        }
+
+        console.log(`[Admin Clear Cache] Single cache clear for ip=${normIp || '-'} key=${cleanKey || '-'} by ${req.adminEmail}`);
+        return res.json({
+            success: true,
+            scope: 'single',
+            ip: normIp || null,
+            key: cleanKey || null,
+            clearCacheAt: now
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
     }
 });
 
@@ -5421,46 +5929,64 @@ app.post('/api/store-config', verifyAdmin, rateLimit('admin'), async (req, res) 
 });
 
 // Store Domains: Get active store domains and gateway config
+// Also issues the CSS style unlock token ONLY to Admin-approved Origins (never to clones).
 app.get('/api/store-domains', async (req, res) => {
     try {
+        await settingsLoadPromise;
         const stored = JSON.parse(JSON.stringify(memorySettings.storeDomains || DEFAULT_STORE_DOMAINS));
-        const primaryStoreUrl = normalizeTrustedUrl(stored.primaryStoreUrl, TRUSTED_STORE_ORIGINS, DEFAULT_STORE_DOMAINS.primaryStoreUrl);
-        const keyGatewayUrl = normalizeTrustedUrl(stored.keyGatewayUrl, TRUSTED_STORE_ORIGINS, DEFAULT_STORE_DOMAINS.keyGatewayUrl);
+        const primaryStoreUrl = normalizeAdminHttpsUrl(stored.primaryStoreUrl, DEFAULT_STORE_DOMAINS.primaryStoreUrl);
+        const keyGatewayUrl = normalizeAdminHttpsUrl(stored.keyGatewayUrl, DEFAULT_STORE_DOMAINS.keyGatewayUrl);
         const searchBackendUrl = normalizeTrustedUrl(stored.searchBackendUrl, TRUSTED_SEARCH_ORIGINS, DEFAULT_STORE_DOMAINS.searchBackendUrl);
         const list = Array.isArray(stored.allowedDomains)
-            ? stored.allowedDomains.map(value => normalizeTrustedUrl(value, TRUSTED_STORE_ORIGINS, '')).filter(Boolean)
+            ? stored.allowedDomains.map(value => normalizeAdminHttpsUrl(value, '')).filter(Boolean)
             : [];
-        for (const required of [primaryStoreUrl, 'https://pathan-sand.vercel.app']) {
-            if (!list.includes(required)) list.push(required);
+        if (primaryStoreUrl && !list.includes(primaryStoreUrl)) {
+            list.unshift(primaryStoreUrl);
         }
         const domains = { primaryStoreUrl, keyGatewayUrl, searchBackendUrl, allowedDomains: [...new Set(list)], updatedAt: Number(stored.updatedAt) || 0 };
-        return res.json({ success: true, domains });
+
+        const reqOrigin = req.get('Origin') ? normalizeAdminHttpsUrl(req.get('Origin'), '') : '';
+        const approvedStoreSet = new Set([
+            ...domains.allowedDomains,
+            primaryStoreUrl
+        ].filter(Boolean));
+        const isApprovedStoreOrigin = Boolean(reqOrigin && (approvedStoreSet.has(reqOrigin) || isLoopbackOrigin(reqOrigin)));
+
+        const responsePayload = { success: true, domains };
+        if (isApprovedStoreOrigin) {
+            responsePayload.authorizedOrigin = true;
+            responsePayload.styleUnlock = STORE_STYLE_SECRET;
+        }
+        return res.json(responsePayload);
     } catch (e) {
         return res.json({ success: true, domains: DEFAULT_STORE_DOMAINS });
     }
 });
 
-// Admin: Save and broadcast updated store domains
+// Admin: Save and broadcast updated store domains (accepts any valid HTTPS domain from verified Admin)
 app.post('/api/admin/store-domains', verifyAdmin, rateLimit('admin'), async (req, res) => {
     try {
         const body = req.body || {};
         const requestedPrimary = String(body.primaryStoreUrl || '').trim();
         const requestedGateway = String(body.keyGatewayUrl || '').trim();
         const requestedSearch = String(body.searchBackendUrl || body.activeStoreUrl || '').trim();
-        const primaryStoreUrl = normalizeTrustedUrl(requestedPrimary, TRUSTED_STORE_ORIGINS, '');
-        const keyGatewayUrl = normalizeTrustedUrl(requestedGateway, TRUSTED_STORE_ORIGINS, '');
-        const searchBackendUrl = normalizeTrustedUrl(requestedSearch, TRUSTED_SEARCH_ORIGINS, '');
+        const primaryStoreUrl = normalizeAdminHttpsUrl(requestedPrimary, '');
+        const keyGatewayUrl = normalizeAdminHttpsUrl(requestedGateway, '');
+        const searchBackendUrl = normalizeTrustedUrl(requestedSearch, TRUSTED_SEARCH_ORIGINS, '') || normalizeAdminHttpsUrl(requestedSearch, '');
         if ((requestedPrimary && !primaryStoreUrl) || (requestedGateway && !keyGatewayUrl) || (requestedSearch && !searchBackendUrl)) {
-            return res.status(400).json({ success: false, error: 'One or more URLs are outside the trusted origin allowlist.' });
+            return res.status(400).json({ success: false, error: 'Please enter valid HTTPS URLs (e.g. https://your-domain.pages.dev).' });
         }
-        const allowedDomains = Array.isArray(body.allowedDomains) 
-            ? body.allowedDomains.map(d => normalizeTrustedUrl(d, TRUSTED_STORE_ORIGINS, '')).filter(Boolean)
+        const allowedDomains = Array.isArray(body.allowedDomains)
+            ? body.allowedDomains.map(d => normalizeAdminHttpsUrl(d, '')).filter(Boolean)
             : (primaryStoreUrl ? [primaryStoreUrl] : []);
+        if (primaryStoreUrl && !allowedDomains.includes(primaryStoreUrl)) {
+            allowedDomains.unshift(primaryStoreUrl);
+        }
 
         const payload = {
             primaryStoreUrl: primaryStoreUrl || DEFAULT_STORE_DOMAINS.primaryStoreUrl,
             keyGatewayUrl: keyGatewayUrl || DEFAULT_STORE_DOMAINS.keyGatewayUrl,
-            allowedDomains: allowedDomains.length > 0 ? allowedDomains : [primaryStoreUrl || DEFAULT_STORE_DOMAINS.primaryStoreUrl],
+            allowedDomains: allowedDomains.length > 0 ? [...new Set(allowedDomains)] : [primaryStoreUrl || DEFAULT_STORE_DOMAINS.primaryStoreUrl],
             searchBackendUrl: searchBackendUrl || DEFAULT_STORE_DOMAINS.searchBackendUrl || 'https://roblox-backend-1jck.onrender.com',
             updatedAt: Date.now()
         };
