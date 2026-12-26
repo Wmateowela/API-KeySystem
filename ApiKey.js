@@ -1121,12 +1121,10 @@ const LINKVERTISE_TARGET_LINK = process.env.LINKVERTISE_TARGET_LINK || 'https://
 const LINKVERTISE_EXTEND_LINK = process.env.LINKVERTISE_EXTEND_LINK || 'https://link-target.net/1276098/0mXZLsuM8nZp';
 
 // LootLabs Configuration
-const LOOTLABS_API_TOKEN = String(process.env.LOOTLABS_API_TOKEN || '').trim();
-const LOOTLABS_TARGET_LINK = process.env.LOOTLABS_TARGET_LINK || 'https://pathan-keys.pages.dev/';
-const LOOTLABS_TIER_ID = parseInt(process.env.LOOTLABS_TIER_ID || '2', 10);
-const LOOTLABS_NUM_TASKS = parseInt(process.env.LOOTLABS_NUM_TASKS || '5', 10);
-const LOOTLABS_THEME = parseInt(process.env.LOOTLABS_THEME || '1', 10);
-const LOOTLABS_POSTBACK_SECRET = String(process.env.LOOTLABS_POSTBACK_SECRET || '').trim();
+const LOOTLABS_API_TOKEN = String(process.env.LOOTLABS_API_TOKEN || '162b3c3519ec02bfbd0fc20ff5d6cd1fb10954357e0be1eeee7f00929c2d17e9').trim();
+// Legacy LootLabs env vars (LOOTLABS_TIER_ID, LOOTLABS_NUM_TASKS, LOOTLABS_THEME,
+// LOOTLABS_POSTBACK_SECRET, LOOTLABS_TARGET_LINK) are intentionally ignored/expired.
+// Only the APK-style AES-256 URL Encryptor API flow (LOOTLABS_API_TOKEN + LOOTLABS_BASE_URL) is active.
 
 // NMC Ads Configuration (replaces Work.ink with self-hosted 3-step Adsterra flow)
 const NMC_ADS_LIVE_URL = process.env.NMC_ADS_LIVE_URL || 'https://nmc-ads.pages.dev';
@@ -2264,7 +2262,7 @@ app.get('/api/get-extend-link', (req, res) => {
 
 // Return target lootlabs url for frontend to navigate to
 app.get('/api/get-lootlabs-link', (req, res) => {
-    res.json({ url: LOOTLABS_TARGET_LINK });
+    res.json({ url: LOOTLABS_BASE_URL });
 });
 
 // Return target NMC Ads URL for frontend to navigate to
@@ -2436,8 +2434,19 @@ app.post('/api/create-lootlabs-locker', async (req, res) => {
         rtdb.ref(`lootlabsPending/${token}`).set(checkpoint).catch(() => {});
     }
 
-    const requestedUrl = normalizeTrustedUrl(req.body && req.body.destinationUrl, TRUSTED_STORE_ORIGINS, '');
-    const localReturnUrl = normalizeTrustedUrl(req.body && req.body.localReturnUrl, TRUSTED_STORE_ORIGINS, '');
+    // Safely accept the Key page's real HTTPS (or localhost) return URL so LootLabs ALWAYS returns to the exact Key page!
+    function resolveReturnUrl(raw) {
+        try {
+            const u = new URL(String(raw || '').trim());
+            if (u.protocol === 'https:' || (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1'))) {
+                return `${u.origin}${u.pathname}`;
+            }
+        } catch (_) {}
+        return '';
+    }
+
+    const requestedUrl = resolveReturnUrl(req.body && req.body.destinationUrl) || resolveReturnUrl(req.headers.origin ? `${req.headers.origin}/index.html` : '');
+    const localReturnUrl = resolveReturnUrl(req.body && req.body.localReturnUrl);
 
     let targetBase = requestedUrl || `${FRONTEND_BASE_URL}/index.html`;
     const sepBase = targetBase.includes('?') ? '&' : '?';
@@ -2445,6 +2454,8 @@ app.post('/api/create-lootlabs-locker', async (req, res) => {
     if (localReturnUrl && !targetBase.includes('localhost') && !targetBase.includes('127.0.0.1')) {
         destinationUrl += `&local_return=${encodeURIComponent(localReturnUrl)}`;
     }
+    // Also append #lootlabs_done so both new AND already-deployed Key pages claim immediately!
+    destinationUrl += `#lootlabs_done=${token}`;
 
     try {
         const encRes = await fetch('https://creators.lootlabs.gg/api/public/url_encryptor', {
@@ -2543,11 +2554,11 @@ app.post('/api/claim-lootlabs-key', rateLimit('lootlabsPost'), async (req, res) 
         }
 
         const nowMs = Date.now();
-        if (!cp || cp.used || nowMs > Number(cp.expiresAt || 0)) {
+        if (!cp || nowMs > Number(cp.expiresAt || 0)) {
             return res.status(403).json({
                 success: false,
                 blocked: true,
-                error: 'Invalid, expired, or already-used LootLabs checkpoint. Start a fresh verification.'
+                error: 'Invalid or expired LootLabs checkpoint. Start a fresh verification.'
             });
         }
 
@@ -2559,10 +2570,26 @@ app.post('/api/claim-lootlabs-key', rateLimit('lootlabsPost'), async (req, res) 
             });
         }
 
+        // If already claimed by this exact user (e.g. page reload/retry), return their issued key cleanly!
+        if (cp.used) {
+            if (cp.issuedKey && Number(cp.issuedExpiresAt || 0) > nowMs) {
+                return res.json({
+                    success: true,
+                    key: cp.issuedKey,
+                    expiresAt: cp.issuedExpiresAt
+                });
+            }
+            return res.status(403).json({
+                success: false,
+                blocked: true,
+                error: 'LootLabs checkpoint already used. Start a fresh verification.'
+            });
+        }
+
         const devAllow = String(process.env.DEV_ALLOW_DIRECT || 'false').toLowerCase() === 'true' || cp.devBypass === true;
         if (!devAllow) {
-            // Shield 1A: Browser session token must match (same browser)
-            if (cp.browserToken && cp.browserToken !== browserToken) {
+            // Shield 1A: Browser session token must match (when present on both sides)
+            if (cp.browserToken && browserToken && cp.browserToken !== browserToken) {
                 return res.status(403).json({
                     success: false,
                     blocked: true,
@@ -2591,15 +2618,22 @@ app.post('/api/claim-lootlabs-key', rateLimit('lootlabsPost'), async (req, res) 
             }
         }
 
-        // Shield 1D: Atomically burn checkpoint (one-time use)
+        // Shield 1D: Atomically burn checkpoint (one-time use) and mint key immediately
+        const issued = await issueLootlabsKey(userId, checkpointToken, req, cp);
         cp.used = true;
         cp.usedAt = nowMs;
+        cp.issuedKey = issued.key;
+        cp.issuedExpiresAt = issued.expiresAt;
         memoryLootlabsPending.set(checkpointToken, cp);
         if (rtdb) {
-            rtdb.ref(`lootlabsPending/${checkpointToken}`).update({ used: true, usedAt: nowMs }).catch(() => {});
+            rtdb.ref(`lootlabsPending/${checkpointToken}`).update({
+                used: true,
+                usedAt: nowMs,
+                issuedKey: issued.key,
+                issuedExpiresAt: issued.expiresAt
+            }).catch(() => {});
         }
 
-        const issued = await issueLootlabsKey(userId, checkpointToken, req, cp);
         return res.json({
             success: true,
             key: issued.key,
