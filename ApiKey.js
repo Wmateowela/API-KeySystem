@@ -2385,344 +2385,229 @@ app.get('/api/claim-key', (req, res) => {
 // LOOTLABS INTEGRATION
 // ============================================================
 
-// Create a LootLabs content locker for the current user
+// ============================================================
+// LOOTLABS AES-256 URL ENCRYPTOR API TOKEN FLOW (GCash / EasyPaisa Protocol)
+// 1. POST /api/create-lootlabs-locker -> Creates IP+Browser bound one-time checkpoint,
+//    encrypts return URL via https://creators.lootlabs.gg/api/public/url_encryptor
+// 2. POST /api/claim-lootlabs-key -> Verifies Token + BrowserToken + IP Hash + Min Time
+//    + Atomic One-Time Burn -> Mints key immediately (no postback polling!)
+// ============================================================
+const LOOTLABS_BASE_URL = String(process.env.LOOTLABS_BASE_URL || 'https://loot-link.com/s?mYpVOUC0').trim();
+const MIN_CHECKPOINT_SECONDS = Math.max(0, Number(process.env.MIN_CHECKPOINT_SECONDS || 25));
+
+function sha256Hex(value) {
+    return crypto.createHash('sha256').update(String(value || '')).digest('hex');
+}
+
 app.post('/api/create-lootlabs-locker', async (req, res) => {
     if (!LOOTLABS_API_TOKEN) {
-        return res.status(503).json({ success: false, error: 'LootLabs integration is not configured.' });
+        return res.status(503).json({ success: false, error: 'Server misconfigured: LOOTLABS_API_TOKEN missing.' });
     }
-    const { userId } = req.body;
-    if (!userId) {
-        return res.status(400).json({ success: false, error: "Missing userId." });
+    const { userId, browserToken } = req.body || {};
+    if (!userId || typeof userId !== 'string' || userId.length > 128) {
+        return res.status(400).json({ success: false, error: 'Missing or invalid userId.' });
+    }
+    const cleanBrowserToken = String(browserToken || '').trim();
+    if (cleanBrowserToken && (cleanBrowserToken.length < 16 || cleanBrowserToken.length > 128)) {
+        return res.status(400).json({ success: false, error: 'Invalid browser session token.' });
     }
 
-    // Unique postbackValue that will be returned in postback GET request
-    const postbackValue = crypto.randomBytes(16).toString('hex');
+    const token = crypto.randomBytes(24).toString('hex');
     const userIp = getClientIp(req);
+    const ipHash = sha256Hex(userIp);
     const userCountry = await getCountry(userIp);
+    const now = Date.now();
+    const expiresAt = now + (20 * 60 * 1000); // 20-minute checkpoint window
 
-    // Store pending entry with user's real browser IP & country
-    const pendingData = {
+    const checkpoint = {
+        token,
         userId,
-        time: Date.now(),
-        redeemed: false,
+        browserToken: cleanBrowserToken,
+        ipHash,
         ip: userIp,
-        country: userCountry
+        country: userCountry,
+        createdAt: now,
+        expiresAt,
+        used: false,
+        devBypass: false
     };
-    memoryLootlabsPending.set(postbackValue, pendingData);
+    memoryLootlabsPending.set(token, checkpoint);
     if (rtdb) {
-        rtdb.ref(`lootlabsPending/${postbackValue}`).set(pendingData).catch(() => {});
+        rtdb.ref(`lootlabsPending/${token}`).set(checkpoint).catch(() => {});
     }
 
-    // Destination URL LootLabs will redirect user to after completion
-    // Supports direct local redirects or forwarding via local_return parameter
     const requestedUrl = normalizeTrustedUrl(req.body && req.body.destinationUrl, TRUSTED_STORE_ORIGINS, '');
     const localReturnUrl = normalizeTrustedUrl(req.body && req.body.localReturnUrl, TRUSTED_STORE_ORIGINS, '');
 
-    let targetBase = requestedUrl || `${FRONTEND_BASE_URL}/key.html`;
+    let targetBase = requestedUrl || `${FRONTEND_BASE_URL}/index.html`;
+    const sepBase = targetBase.includes('?') ? '&' : '?';
+    let destinationUrl = `${targetBase}${sepBase}lootlabs_token=${token}`;
     if (localReturnUrl && !targetBase.includes('localhost') && !targetBase.includes('127.0.0.1')) {
-        targetBase += (targetBase.includes('?') ? '&' : '?') + `local_return=${encodeURIComponent(localReturnUrl)}`;
+        destinationUrl += `&local_return=${encodeURIComponent(localReturnUrl)}`;
     }
-    const destinationUrl = `${targetBase}#lootlabs_done=${postbackValue}`;
 
     try {
-        const llResponse = await fetch('https://creators.lootlabs.gg/api/public/content_locker', {
+        const encRes = await fetch('https://creators.lootlabs.gg/api/public/url_encryptor', {
             method: 'POST',
             headers: {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-                'Authorization': `Bearer ${LOOTLABS_API_TOKEN}`
+                'Authorization': `Bearer ${LOOTLABS_API_TOKEN}`,
+                'Content-Type': 'application/json'
             },
-            body: JSON.stringify({
-                title: 'Buy Roblox Key Verification',
-                url: destinationUrl,
-                tier_id: LOOTLABS_TIER_ID,
-                number_of_tasks: LOOTLABS_NUM_TASKS,
-                theme: LOOTLABS_THEME,
-                // Pass our postbackValue so LootLabs can echo it back in the postback
-                // (LootLabs appends it as ?postbackValue= to the postback URL configured in dashboard)
-                postback: postbackValue
-            })
+            body: JSON.stringify({ destination_url: destinationUrl })
         });
 
-        const llData = await llResponse.json().catch(() => ({}));
-        console.log("[LootLabs create-locker]", llResponse.status, JSON.stringify(llData).slice(0, 300));
-
-        // LootLabs returns message as an array (sometimes single object) — handle both
-        let locker = null;
-        if (Array.isArray(llData.message) && llData.message.length > 0) {
-            locker = llData.message[0];
-        } else if (llData.message && typeof llData.message === 'object') {
-            locker = llData.message;
+        const encData = await encRes.json().catch(() => null);
+        if (!encRes.ok || !encData || typeof encData.message !== 'string' || !encData.message) {
+            console.error('[LootLabs Encryptor Error]', encRes.status, encData);
+            return res.status(502).json({ success: false, error: 'LootLabs URL encryption failed. Please try again.' });
         }
 
-        if (llResponse.ok && locker && (locker.loot_url || locker.short)) {
-            const lootUrl = locker.loot_url || `https://lootdest.org/s?${locker.short}`;
-            const lootUrlWithPuid = lootUrl + (lootUrl.includes('?') ? '&' : '?') + `puid=${postbackValue}`;
-            return res.json({
-                success: true,
-                lockerUrl: lootUrlWithPuid,
-                postbackValue
-            });
-        }
+        const sep = LOOTLABS_BASE_URL.includes('?') ? '&' : '?';
+        const finalLootUrl = `${LOOTLABS_BASE_URL}${sep}data=${encData.message}`;
 
-        const errMsg = (llData && llData.message) ? (typeof llData.message === 'string' ? llData.message : JSON.stringify(llData.message)) : "Failed to create LootLabs locker.";
-        return res.status(500).json({ success: false, error: errMsg });
+        return res.json({
+            success: true,
+            lockerUrl: finalLootUrl,
+            token,
+            postbackValue: token
+        });
     } catch (err) {
-        console.error("LootLabs create error:", err.message);
-        return res.status(500).json({ success: false, error: "LootLabs API error: " + err.message });
+        console.error('LootLabs encryptor error:', err.message);
+        return res.status(500).json({ success: false, error: 'LootLabs API error: ' + err.message });
     }
 });
 
-// Shared: process a verified LootLabs postback and issue the key.
-// Used by BOTH the real postback endpoint AND the dev-only simulate endpoint.
-async function redeemLootlabsPostback(postbackValue, req) {
-    if (!postbackValue || typeof postbackValue !== 'string' || postbackValue.trim().length === 0) {
-        return { status: 400, message: "Invalid postbackValue" };
-    }
-
-    const cleanPostback = postbackValue.trim();
-    let pending = memoryLootlabsPending.get(cleanPostback);
-    let matchedDocId = cleanPostback;
-
-    if (!pending && rtdb) {
-        try {
-            const snap = await rtdb.ref(`lootlabsPending/${cleanPostback}`).once('value');
-            if (snap.exists()) {
-                pending = snap.val();
-                matchedDocId = cleanPostback;
-            }
-        } catch (e) {}
-    }
-
-    if (!pending) {
-        console.warn(`[LootLabs Postback] Unknown postbackValue received: "${cleanPostback}"`);
-        return { status: 404, message: "Unknown postbackValue" };
-    }
-    if (pending.redeemed && pending.key) {
-        return { status: 200, message: "ALREADY_REDEEMED", key: pending.key, expiresAt: pending.expiresAt, userId: pending.userId };
-    }
-
-    const userId = pending.userId;
-    if (!userId) {
-        return { status: 400, message: "Missing userId in pending entry" };
-    }
-
-    // Mark redeemed FIRST (prevents any double issue)
-    pending.redeemed = true;
-    memoryLootlabsPending.set(matchedDocId, pending);
-
-    const issued = await issueLootlabsKey(userId, matchedDocId, req, pending);
-    pending.key = issued.key;
-    pending.expiresAt = issued.expiresAt;
-    memoryLootlabsPending.set(matchedDocId, pending);
-
-    if (rtdb) {
-        rtdb.ref(`lootlabsPending/${matchedDocId}`).update({ 
-            redeemed: true, 
-            key: issued.key, 
-            expiresAt: issued.expiresAt, 
-            redeemedAt: Date.now() 
-        }).catch(() => {});
-    }
-
-    console.log(`[LootLabs Postback Verified] Key ${issued.key} issued for user ${userId} (postback: ${matchedDocId})`);
-    return { status: 200, message: "OK", key: issued.key, expiresAt: issued.expiresAt, userId };
-}
-
-// LootLabs Postback - LootLabs server sends GET or POST request here when user completes the locker.
-const recentLootlabsPostbacks = []; // last 20 postback attempts (for debugging)
-const handleLootlabsPostback = async (req, res) => {
-    // Log EVERY postback attempt for debugging
-    const logEntry = {
-        time: new Date().toISOString(),
-        queryKeys: Object.keys(req.query || {}),
-        bodyKeys: Object.keys(req.body || {}),
-        ip: getClientIp(req)
-    };
-    recentLootlabsPostbacks.push(logEntry);
-    if (recentLootlabsPostbacks.length > 20) recentLootlabsPostbacks.shift();
-    console.log(`[LootLabs Postback RECEIVED] queryKeys=${logEntry.queryKeys.join(',')} bodyKeys=${logEntry.bodyKeys.join(',')} ip=${logEntry.ip}`);
-
-    // Accept postbackValue parameter from query OR body
-    const postbackValue = req.query.postbackValue || 
-                          req.query.click_id ||
-                          req.query.postback || 
-                          req.query.pbv || 
-                          req.query.unique_id || 
-                          req.query.uniqueId || 
-                          req.query.UNIQUE_ID ||
-                          (req.body && (req.body.postbackValue || req.body.click_id || req.body.postback || req.body.unique_id));
-    const secret = req.query.secret || (req.body && req.body.secret);
-
-    if (!postbackValue) {
-        console.warn('[LootLabs Postback] No postbackValue in query or body.');
-        return res.status(400).send("Missing postbackValue");
-    }
-
-    // Fail closed: a missing server secret or unsigned callback must never issue a key.
-    if (!LOOTLABS_POSTBACK_SECRET) {
-        console.error('[LootLabs Postback] LOOTLABS_POSTBACK_SECRET is not configured.');
-        return res.status(503).send('Postback verification is not configured');
-    }
-    if (!safeSecretEqual(secret, LOOTLABS_POSTBACK_SECRET)) {
-        console.warn('[LootLabs Postback] Rejected unsigned or invalid callback.');
-        return res.status(403).send('Invalid secret');
-    }
-
-    try {
-        const result = await redeemLootlabsPostback(postbackValue, req);
-        return res.status(result.status).send(result.message);
-    } catch (err) {
-        console.error("LootLabs postback error:", err);
-        return res.status(500).send("Server error");
-    }
-};
-
-app.get('/api/lootlabs-postback', handleLootlabsPostback);
-app.post('/api/lootlabs-postback', handleLootlabsPostback);
-
-// DEBUG: View recent postback attempts
-app.get('/api/debug/recent-postbacks', verifyAdmin, rateLimit('admin'), (req, res) => {
-    res.json({ count: recentLootlabsPostbacks.length, postbacks: recentLootlabsPostbacks });
-});
-
-// DEV ONLY: simulate a LootLabs postback for local testing.
-// This uses the SAME secure code path as the real postback, so no bypass is introduced.
-// Automatically disabled on production/cloud hosts.
-app.post('/api/dev/simulate-lootlabs-complete', async (req, res) => {
-    const isCloudHost = !!(process.env.RENDER || process.env.RENDER_EXTERNAL_URL || process.env.DYNO || process.env.NODE_ENV === 'production');
-    const isDev = process.env.ENABLE_LOCAL_KEY_GEN === 'true' && !isCloudHost;
-    if (!isDev) {
-        return res.status(404).json({ success: false, error: "Endpoint not available." });
-    }
-
-    const { postbackValue } = req.body;
-    if (!postbackValue || typeof postbackValue !== 'string') {
-        return res.status(400).json({ success: false, error: "Missing postbackValue." });
-    }
-
-    try {
-        const result = await redeemLootlabsPostback(postbackValue, req);
-        return res.status(result.status).json({ success: result.status === 200, message: result.message, key: result.key, expiresAt: result.expiresAt });
-    } catch (err) {
-        return res.status(500).json({ success: false, error: err.message });
-    }
-});
-
-// Helper: issue a fresh LootLabs key for a user (shared by postback + claim)
-async function issueLootlabsKey(userId, postbackValue, req, pending = null) {
+// Helper: issue a fresh LootLabs key for a verified checkpoint
+async function issueLootlabsKey(userId, checkpointToken, req, pending = null) {
     const keyString = [1, 2, 3].map(() => crypto.randomBytes(2).toString('hex').toUpperCase()).join('-');
     const now = Date.now();
     const expiresAt = now + getProviderDurationMs('lootlabs');
-    
-    // Prefer the real user's IP and Country captured when they created the locker,
-    // instead of LootLabs postback server's US datacenter IP.
-    let ip = (pending && pending.ip && pending.ip !== 'unknown') ? pending.ip : getClientIp(req);
-    let country = (pending && pending.country && pending.country !== 'Unknown') ? pending.country : await getCountry(ip);
+
+    const ip = (pending && pending.ip && pending.ip !== 'unknown') ? pending.ip : getClientIp(req);
+    const country = (pending && pending.country && pending.country !== 'Unknown') ? pending.country : await getCountry(ip);
 
     const newKeyDoc = {
         key: keyString,
-        userId: userId,
+        userId,
         createdAt: now,
-        expiresAt: expiresAt,
+        expiresAt,
         revoked: false,
         provider: 'lootlabs',
         providerUsage: { lootlabs: now },
-        ip: ip,
-        country: country,
+        ip,
+        country,
         maxUsers: 1,
         usedUsers: 1,
         usedBy: [userId],
-        note: 'Generated via LootLabs',
-        lootlabsPostback: postbackValue || null
+        note: 'Generated via LootLabs (AES-256 Token)',
+        lootlabsPostback: checkpointToken || null
     };
-    // Save to RAM + RTDB + Firestore
     await saveKeyToStorage(keyString, newKeyDoc);
 
-    const claimDoc = {
-        key: keyString,
-        expiresAt: expiresAt,
-        issuedAt: now
-    };
+    const claimDoc = { key: keyString, expiresAt, issuedAt: now };
     if (rtdb) {
         rtdb.ref(`lootlabsClaimed/${userId}`).set(claimDoc).catch(() => {});
     }
     memoryLootlabsPending.set(`__claimed_${userId}`, { key: keyString, expiresAt, time: now });
-    console.log(`[Key Issued] ${keyString} for ${userId} via LootLabs`);
+    bumpDashboardRevision();
+    console.log(`[Key Issued] ${keyString} for ${userId} via LootLabs AES-256 Token`);
     return { key: keyString, expiresAt };
 }
 
-// Frontend polls / claims a LootLabs-issued key after being redirected back
+// Anti-Bypasser Verification (Token + Same Browser + Same IP + Min Human Time + One-Time Burn) -> Mint Key
 app.post('/api/claim-lootlabs-key', rateLimit('lootlabsPost'), async (req, res) => {
-    const { userId, postbackValue } = req.body;
-    if (!userId) {
-        return res.status(400).json({ success: false, error: "Missing userId." });
-    }
-    if (!postbackValue || typeof postbackValue !== 'string' || postbackValue.trim().length === 0) {
-        return res.status(400).json({ success: false, error: "Missing or invalid postbackValue." });
-    }
+    const body = req.body || {};
+    const userId = String(body.userId || '').trim();
+    const checkpointToken = String(body.token || body.postbackValue || '').trim();
+    const browserToken = String(body.browserToken || '').trim();
 
-    const cleanPostback = postbackValue.trim();
-
-    // 🔒 Input validation
-    if (typeof userId !== 'string' || userId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(userId)) {
-        return res.status(400).json({ success: false, error: "Invalid userId format." });
+    if (!userId || userId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(userId)) {
+        return res.status(400).json({ success: false, error: 'Invalid userId.' });
     }
-    if (cleanPostback.length > 128) {
-        return res.status(400).json({ success: false, error: "Invalid postbackValue." });
+    if (!checkpointToken || checkpointToken.length < 24 || checkpointToken.length > 128) {
+        return res.status(403).json({
+            success: false,
+            blocked: true,
+            error: "Direct access blocked. Click 'LootLabs' and complete the verification."
+        });
     }
 
     try {
-        // 1. Check in-memory claimed cache for this user
-        const memClaimed = memoryLootlabsPending.get(`__claimed_${userId}`);
-        if (memClaimed && memClaimed.expiresAt > Date.now()) {
-            return res.json({ success: true, key: memClaimed.key, expiresAt: memClaimed.expiresAt });
-        }
-
-        // 2. Check pending entry by postbackValue (memory + RTDB)
-        let pending = memoryLootlabsPending.get(cleanPostback);
-        if (!pending && rtdb) {
+        // Look up checkpoint in RAM or RTDB
+        let cp = memoryLootlabsPending.get(checkpointToken);
+        if (!cp && rtdb) {
             try {
-                const snap = await rtdb.ref(`lootlabsPending/${cleanPostback}`).once('value');
-                if (snap.exists()) pending = snap.val();
+                const snap = await rtdb.ref(`lootlabsPending/${checkpointToken}`).once('value');
+                if (snap.exists()) cp = snap.val();
             } catch (e) {}
         }
 
-        // 3. Scan memory keys for matching postbackValue
-        for (const [k, v] of memoryKeys.entries()) {
-            if (v.userId === userId && v.lootlabsPostback === cleanPostback && v.expiresAt > Date.now()) {
-                return res.json({ success: true, key: k, expiresAt: v.expiresAt });
+        const nowMs = Date.now();
+        if (!cp || cp.used || nowMs > Number(cp.expiresAt || 0)) {
+            return res.status(403).json({
+                success: false,
+                blocked: true,
+                error: 'Invalid, expired, or already-used LootLabs checkpoint. Start a fresh verification.'
+            });
+        }
+
+        if (cp.userId && cp.userId !== userId) {
+            return res.status(403).json({
+                success: false,
+                blocked: true,
+                error: 'Session does not match current user.'
+            });
+        }
+
+        const devAllow = String(process.env.DEV_ALLOW_DIRECT || 'false').toLowerCase() === 'true' || cp.devBypass === true;
+        if (!devAllow) {
+            // Shield 1A: Browser session token must match (same browser)
+            if (cp.browserToken && cp.browserToken !== browserToken) {
+                return res.status(403).json({
+                    success: false,
+                    blocked: true,
+                    error: 'Bypass / session mismatch detected! Complete LootLabs in the exact same browser.'
+                });
+            }
+
+            // Shield 1B: Same IP hash check
+            const currentIpHash = sha256Hex(getClientIp(req));
+            if (cp.ipHash && cp.ipHash !== currentIpHash) {
+                return res.status(403).json({
+                    success: false,
+                    blocked: true,
+                    error: 'Bypass detected (IP mismatch). Disable VPN/bypasser and complete LootLabs normally.'
+                });
+            }
+
+            // Shield 1C: Minimum human completion time check
+            const elapsedSec = (nowMs - Number(cp.createdAt || 0)) / 1000;
+            if (elapsedSec < MIN_CHECKPOINT_SECONDS) {
+                return res.status(403).json({
+                    success: false,
+                    blocked: true,
+                    error: `Bypass detected (completed too fast: ${Math.floor(elapsedSec)}s). Complete LootLabs genuinely.`
+                });
             }
         }
 
-        // 4. Check RTDB lootlabsClaimed for this user (postback may have stored key here)
+        // Shield 1D: Atomically burn checkpoint (one-time use)
+        cp.used = true;
+        cp.usedAt = nowMs;
+        memoryLootlabsPending.set(checkpointToken, cp);
         if (rtdb) {
-            try {
-                const snap = await rtdb.ref(`lootlabsClaimed/${userId}`).once('value');
-                if (snap.exists()) {
-                    const data = snap.val();
-                    if (data && data.key && data.expiresAt > Date.now()) {
-                        memoryLootlabsPending.set(`__claimed_${userId}`, { key: data.key, expiresAt: data.expiresAt, time: Date.now() });
-                        return res.json({ success: true, key: data.key, expiresAt: data.expiresAt });
-                    }
-                }
-            } catch (e) {}
+            rtdb.ref(`lootlabsPending/${checkpointToken}`).update({ used: true, usedAt: nowMs }).catch(() => {});
         }
 
-        if (pending) {
-            if (pending.userId && pending.userId !== userId) {
-                return res.status(403).json({ success: false, error: "Session does not match current user." });
-            }
-            if (pending.redeemed && pending.key && pending.expiresAt > Date.now()) {
-                return res.json({ success: true, key: pending.key, expiresAt: pending.expiresAt });
-            }
-            return res.status(404).json({ success: false, error: "Waiting for LootLabs confirmation. Please finish all tasks on LootLabs." });
-        }
-
-        return res.status(404).json({ success: false, error: "No verified LootLabs session found. Please complete the tasks." });
+        const issued = await issueLootlabsKey(userId, checkpointToken, req, cp);
+        return res.json({
+            success: true,
+            key: issued.key,
+            expiresAt: issued.expiresAt
+        });
     } catch (err) {
-        console.error("LootLabs claim error:", err);
-        return res.status(500).json({ success: false, error: "Server error: " + err.message });
+        console.error('LootLabs claim error:', err);
+        return res.status(500).json({ success: false, error: 'Server error: ' + err.message });
     }
 });
 
@@ -6198,6 +6083,544 @@ const membership = installMembership({
         const snap = await rtdb.ref('keys').once('value');
         const records = snap.val() || {};
         return Object.entries(records).filter(([, data]) => data && typeof data === 'object').map(([key, data]) => ({ key: String(data.key || key).toUpperCase(), ...data }));
+    }
+});
+
+// =============================================================================
+//  ROBLOX GAME KEY GENERATION, STATUS & VERIFICATION API
+//  Dual-Syncs every generated key to BOTH Admin Dashboards:
+//    1) buy-r-bl0x (Backend (Admin)\Admin -> keys/<KEY>)
+//    2) roblox-app-69feb (My Visuals\Admin-Dashboard -> access_keys/<KEY>)
+// =============================================================================
+const ROBLOX_GAME_API_KEY = String(process.env.ROBLOX_GAME_API_KEY || 'rbx_game_live_9f4c8e2a7b1d6053c8a4e2f91d7b3c60a5e8f124').trim();
+const VISUALS_ADMIN_RTDB_URL = String(process.env.VISUALS_ADMIN_RTDB_URL || 'https://roblox-app-69feb-default-rtdb.firebaseio.com').trim().replace(/\/+$/, '');
+const VISUALS_ADMIN_RTDB_SECRET = String(process.env.VISUALS_ADMIN_RTDB_SECRET || '').trim();
+const VISUALS_ADMIN_API_KEY = String(process.env.VISUALS_ADMIN_API_KEY || 'AIzaSyBcKtQIXcFsWmsZols5cmOgJWdOeZYIWCA').trim();
+const VISUALS_ADMIN_EMAIL = String(process.env.VISUALS_ADMIN_EMAIL || '').trim();
+const VISUALS_ADMIN_PASSWORD = String(process.env.VISUALS_ADMIN_PASSWORD || '').trim();
+const VISUALS_ADMIN_ALLOWED_APPS = String(process.env.VISUALS_ADMIN_ALLOWED_APPS || 'roblox_desktop,gcash,easypaisa')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+const VALID_GAME_TIERS = new Set(['basic', 'plus', 'vip']);
+
+let visualsIdTokenCache = { token: '', expiresAt: 0 };
+
+async function getVisualsAdminAuthToken(forceRefresh = false) {
+    // Priority 1: Direct RTDB Database Secret (if provided)
+    if (VISUALS_ADMIN_RTDB_SECRET) return VISUALS_ADMIN_RTDB_SECRET;
+
+    // Priority 2: Firebase Auth Email/Password ID Token (matches database.rules.json allowlist!)
+    if (!VISUALS_ADMIN_EMAIL || !VISUALS_ADMIN_PASSWORD || !VISUALS_ADMIN_API_KEY) {
+        return '';
+    }
+    const now = Date.now();
+    if (!forceRefresh && visualsIdTokenCache.token && now < visualsIdTokenCache.expiresAt) {
+        return visualsIdTokenCache.token;
+    }
+    try {
+        const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(VISUALS_ADMIN_API_KEY)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                email: VISUALS_ADMIN_EMAIL,
+                password: VISUALS_ADMIN_PASSWORD,
+                returnSecureToken: true
+            }),
+            signal: AbortSignal.timeout(7000)
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data && data.idToken) {
+            const ttlSec = Math.max(300, (Number(data.expiresIn) || 3600) - 300);
+            visualsIdTokenCache = { token: data.idToken, expiresAt: now + ttlSec * 1000 };
+            return data.idToken;
+        }
+        console.warn('[Visuals Admin Auth] Sign-in failed:', data?.error?.message || res.status);
+    } catch (e) {
+        console.warn('[Visuals Admin Auth] Error:', e.message);
+    }
+    return '';
+}
+
+function formatDurationLabel(durationMs) {
+    if (!durationMs || durationMs <= 0) return 'Lifetime';
+    const days = Math.round(durationMs / 86400000);
+    if (days >= 1 && Math.abs(durationMs - days * 86400000) < 60000) {
+        return days === 1 ? '1 Day' : `${days} Days`;
+    }
+    const hours = Math.round(durationMs / 3600000);
+    if (hours >= 1) return hours === 1 ? '1 Hour' : `${hours} Hours`;
+    return `${Math.max(1, Math.round(durationMs / 60000))} Mins`;
+}
+
+async function mirrorKeyToVisualsAdmin(keyString, data, method = 'PUT', retried = false) {
+    if (!VISUALS_ADMIN_RTDB_URL || !keyString) return { ok: false, reason: 'not_configured' };
+    try {
+        const authToken = await getVisualsAdminAuthToken(retried);
+        const authQuery = authToken ? `?auth=${encodeURIComponent(authToken)}` : '';
+        const targetUrl = `${VISUALS_ADMIN_RTDB_URL}/access_keys/${encodeURIComponent(keyString)}.json${authQuery}`;
+        const res = await fetch(targetUrl, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(data),
+            signal: AbortSignal.timeout(7000)
+        });
+        if ((res.status === 401 || res.status === 403) && !retried && VISUALS_ADMIN_EMAIL && VISUALS_ADMIN_PASSWORD) {
+            return mirrorKeyToVisualsAdmin(keyString, data, method, true);
+        }
+        if (!res.ok) {
+            const errTxt = await res.text().catch(() => '');
+            console.warn(`[Visuals Admin Mirror] ${method} ${keyString} failed (${res.status}): ${errTxt.slice(0, 180)}`);
+            return { ok: false, status: res.status, error: errTxt.slice(0, 160) };
+        }
+        return { ok: true, status: res.status };
+    } catch (e) {
+        console.warn(`[Visuals Admin Mirror] ${method} ${keyString} error:`, e.message);
+        return { ok: false, error: e.message };
+    }
+}
+
+function verifyRobloxGameApi(req, res, next) {
+    const provided = String(
+        req.headers['x-api-key'] ||
+        req.headers['x-game-api-key'] ||
+        extractBearer(req) ||
+        (req.body && req.body.apiKey) ||
+        (req.query && req.query.apiKey) ||
+        ''
+    ).trim();
+
+    if (!provided || !ROBLOX_GAME_API_KEY) {
+        return res.status(401).json({ success: false, error: 'Missing API key. Pass x-api-key header.' });
+    }
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(ROBLOX_GAME_API_KEY, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.status(403).json({ success: false, error: 'Invalid Roblox Game API key.' });
+    }
+    next();
+}
+
+function parseRobloxDurationMs(body = {}) {
+    if (body.duration !== undefined && body.duration !== null && body.duration !== '') {
+        if (typeof body.duration === 'number' && Number.isFinite(body.duration)) {
+            return body.duration <= 0 ? 0 : Math.floor(body.duration);
+        }
+        const raw = String(body.duration).trim().toLowerCase();
+        if (raw === '0' || raw === 'lifetime' || raw === 'permanent' || raw === 'forever') return 0;
+        const m = raw.match(/^(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months)$/);
+        if (m) {
+            const val = parseFloat(m[1]);
+            const unit = m[2];
+            if (unit.startsWith('s')) return Math.round(val * 1000);
+            if (unit.startsWith('mo')) return Math.round(val * 30 * 24 * 60 * 60 * 1000);
+            if (unit.startsWith('m')) return Math.round(val * 60 * 1000);
+            if (unit.startsWith('h')) return Math.round(val * 60 * 60 * 1000);
+            if (unit.startsWith('d')) return Math.round(val * 24 * 60 * 60 * 1000);
+            if (unit.startsWith('w')) return Math.round(val * 7 * 24 * 60 * 60 * 1000);
+        }
+        const numeric = Number(raw);
+        if (Number.isFinite(numeric) && numeric >= 0) return Math.floor(numeric);
+    }
+    if (body.durationDays !== undefined) {
+        const d = Number(body.durationDays);
+        return Number.isFinite(d) && d > 0 ? Math.round(d * 24 * 60 * 60 * 1000) : 0;
+    }
+    if (body.durationHours !== undefined) {
+        const h = Number(body.durationHours);
+        return Number.isFinite(h) && h > 0 ? Math.round(h * 60 * 60 * 1000) : 0;
+    }
+    if (body.durationMinutes !== undefined) {
+        const mins = Number(body.durationMinutes);
+        return Number.isFinite(mins) && mins > 0 ? Math.round(mins * 60 * 1000) : 0;
+    }
+    if (body.durationMs !== undefined) {
+        const ms = Number(body.durationMs);
+        return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
+    }
+    // Default: 24 hours
+    return 24 * 60 * 60 * 1000;
+}
+
+function formatRemainingTime(ms) {
+    if (ms === null) return 'Lifetime';
+    if (ms <= 0) return 'Expired';
+    const totalSeconds = Math.floor(ms / 1000);
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+    if (hours > 0) return `${hours}h ${minutes}m`;
+    if (minutes > 0) return `${minutes}m ${seconds}s`;
+    return `${seconds}s`;
+}
+
+function normalizeGameTier(raw) {
+    const clean = String(raw || 'basic').trim().toLowerCase();
+    if (clean === 'vip' || clean === 'plus' || clean === 'basic') return clean;
+    if (clean === 'free' || clean === 'none') return 'basic';
+    if (clean === 'premium' || clean === 'pro') return 'plus';
+    return null;
+}
+
+function buildRobloxKeyPayload(record, now = Date.now()) {
+    const isLifetime = !record.expiresAt || Number(record.expiresAt) === 0;
+    const expired = !isLifetime && Number(record.expiresAt) <= now;
+    const banned = !!(record.banned || (record.banUntil && Number(record.banUntil) > now));
+    const revoked = !!record.revoked;
+    let status = 'active';
+    if (banned) status = 'banned';
+    else if (revoked) status = 'revoked';
+    else if (expired) status = 'expired';
+
+    const remainingMs = isLifetime ? null : Math.max(0, Number(record.expiresAt) - now);
+    const tier = normalizeGameTier(record.tier) || 'basic';
+
+    return {
+        key: record.key,
+        valid: status === 'active',
+        status,
+        tier,
+        tierLabel: tier === 'vip' ? 'VIP' : (tier === 'plus' ? 'Plus' : 'Basic'),
+        isLifetime,
+        createdAt: Number(record.createdAt) || 0,
+        expiresAt: isLifetime ? 0 : Number(record.expiresAt),
+        remainingMs: isLifetime ? 0 : remainingMs,
+        remainingSeconds: isLifetime ? 0 : Math.floor(remainingMs / 1000),
+        remainingFormatted: formatRemainingTime(remainingMs),
+        maxUsers: Number(record.maxUsers) || 1,
+        usedUsers: Array.isArray(record.usedBy) ? record.usedBy.length : (Number(record.usedUsers) || 0),
+        revoked,
+        banned,
+        robloxUserId: record.robloxUserId || null,
+        robloxUsername: record.robloxUsername || '',
+        note: record.note || ''
+    };
+}
+
+const pendingVisualsMirrors = new Map(); // keyString -> mirrorPayload (auto-flushed once token arrives)
+
+async function flushPendingVisualsMirrors() {
+    if (!pendingVisualsMirrors.size) return 0;
+    let flushed = 0;
+    for (const [k, payload] of [...pendingVisualsMirrors.entries()]) {
+        const r = await mirrorKeyToVisualsAdmin(k, payload, 'PUT');
+        if (r && r.ok) {
+            pendingVisualsMirrors.delete(k);
+            flushed++;
+        }
+    }
+    if (flushed > 0) console.log(`[Visuals Admin Mirror] ✅ Flushed ${flushed} queued key(s) to roblox-app-69feb!`);
+    return flushed;
+}
+
+// Local Admin-Dashboard token bridge + backfill sync
+app.options('/api/internal/visuals-token', (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-api-key');
+    return res.sendStatus(204);
+});
+
+app.post('/api/internal/visuals-token', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+    const ip = getClientIp(req);
+    const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip === 'localhost';
+    const hasApiKey = req.headers['x-api-key'] && req.headers['x-api-key'] === ROBLOX_GAME_API_KEY;
+    if (!isLocal && !hasApiKey) {
+        return res.status(403).json({ success: false, error: 'Forbidden' });
+    }
+    const token = String((req.body && req.body.idToken) || '').trim();
+    if (!token || token.length < 50) {
+        return res.status(400).json({ success: false, error: 'Invalid idToken' });
+    }
+    visualsIdTokenCache = { token, expiresAt: Date.now() + (50 * 60 * 1000) };
+    const flushed = await flushPendingVisualsMirrors();
+    return res.json({ success: true, flushed });
+});
+
+app.options('/api/internal/visuals-game-keys', (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-api-key');
+    return res.sendStatus(204);
+});
+
+app.get('/api/internal/visuals-game-keys', (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+    const ip = getClientIp(req);
+    const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip === 'localhost';
+    const hasApiKey = req.headers['x-api-key'] && req.headers['x-api-key'] === ROBLOX_GAME_API_KEY;
+    if (!isLocal && !hasApiKey) {
+        return res.status(403).json({ success: false, error: 'Forbidden' });
+    }
+    const gameKeys = [];
+    for (const [k, rec] of memoryKeys.entries()) {
+        if (!rec || rec.provider !== 'roblox_game') continue;
+        const durMs = (rec.expiresAt && rec.createdAt && rec.expiresAt > rec.createdAt) ? (rec.expiresAt - rec.createdAt) : 0;
+        const t = String(rec.tier || 'basic').toLowerCase();
+        gameKeys.push({
+            code: k,
+            tier: t === 'vip' ? 'VIP' : (t === 'plus' ? 'Plus' : 'Basic'),
+            allowedApps: VISUALS_ADMIN_ALLOWED_APPS,
+            durationMs: durMs,
+            durationLabel: formatDurationLabel(durMs),
+            createdAt: Number(rec.createdAt) || Date.now(),
+            activatedAt: Number(rec.createdAt) || Date.now(),
+            expiresAt: rec.expiresAt > 0 ? Number(rec.expiresAt) : null,
+            maxUsers: Number(rec.maxUsers) || 1,
+            allowSameHomeIp: !!rec.ipCheck,
+            source: 'roblox_game',
+            createdBy: rec.robloxUsername || 'Roblox Game API',
+            robloxUserId: rec.robloxUserId || null,
+            robloxUsername: rec.robloxUsername || '',
+            note: rec.note || '',
+            revoked: !!rec.revoked
+        });
+    }
+    return res.json({ success: true, keys: gameKeys });
+});
+
+// 1. Generate a new key from a Roblox game (VIP / Plus / Basic + custom time)
+app.post('/api/roblox/generate-key', verifyRobloxGameApi, async (req, res) => {
+    try {
+        const body = req.body || {};
+        const tier = normalizeGameTier(body.tier || body.plan || body.role || 'basic');
+        if (!tier || !VALID_GAME_TIERS.has(tier)) {
+            return res.status(400).json({ success: false, error: 'Invalid tier. Allowed values: basic, plus, vip.' });
+        }
+
+        const now = Date.now();
+        const durationMs = parseRobloxDurationMs(body);
+        const expiresAt = durationMs === 0 ? 0 : now + durationMs;
+        const maxUsers = Math.max(1, Math.min(1000, parseInt(body.maxUsers, 10) || 1));
+
+        let keyString = '';
+        if (body.customKey && String(body.customKey).trim()) {
+            keyString = String(body.customKey).trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+            if (keyString.length < 6 || keyString.length > 64) {
+                return res.status(400).json({ success: false, error: 'customKey must be 6-64 characters (A-Z, 0-9, dash).' });
+            }
+            const existing = await getKeyFromStorage(keyString);
+            if (existing) {
+                return res.status(409).json({ success: false, error: 'Key already exists.' });
+            }
+        } else {
+            const defaultPrefix = tier.toUpperCase() + '-';
+            const rawPrefix = body.prefix !== undefined ? String(body.prefix).trim().toUpperCase().replace(/[^A-Z0-9-]/g, '') : defaultPrefix;
+            const prefix = rawPrefix ? (rawPrefix.endsWith('-') ? rawPrefix : `${rawPrefix}-`) : '';
+            keyString = prefix + [1, 2, 3].map(() => crypto.randomBytes(2).toString('hex').toUpperCase()).join('-');
+        }
+
+        const ip = getClientIp(req);
+        const boundEmail = String(body.boundEmail || '').trim().toLowerCase();
+        const robloxUserId = body.robloxUserId ? String(body.robloxUserId).trim() : '';
+        const robloxUsername = body.robloxUsername ? String(body.robloxUsername).trim().slice(0, 64) : '';
+        const note = String(body.note || (robloxUsername ? `Roblox Game (${robloxUsername})` : 'Generated via Roblox Game API')).slice(0, 200);
+
+        const newKey = {
+            key: keyString,
+            userId: robloxUserId ? `rblx_${robloxUserId}` : `game_${now}`,
+            robloxUserId: robloxUserId || null,
+            robloxUsername,
+            createdAt: now,
+            expiresAt,
+            revoked: false,
+            adminCreated: true,
+            provider: 'roblox_game',
+            maxUsers,
+            usedBy: [],
+            usedUsers: 0,
+            usedIps: [],
+            ipCheck: !!body.ipCheck,
+            tier,
+            boundEmail,
+            emailOptional: body.emailOptional !== false && !boundEmail,
+            subscriptionExpiresAt: (tier !== 'basic' && expiresAt > 0) ? expiresAt : 0,
+            note,
+            ip,
+            country: 'RBX'
+        };
+
+        await saveKeyToStorage(keyString, newKey);
+        bumpDashboardRevision();
+
+        // Dual-sync exact same key to D:\UnderControl\My Visuals\Admin-Dashboard (roblox-app-69feb/access_keys)
+        const allowedApps = Array.isArray(body.allowedApps) && body.allowedApps.length
+            ? body.allowedApps.map(a => String(a).trim()).filter(Boolean)
+            : VISUALS_ADMIN_ALLOWED_APPS;
+        const mirrorPayload = {
+            code: keyString,
+            tier: tier === 'vip' ? 'VIP' : (tier === 'plus' ? 'Plus' : 'Basic'),
+            allowedApps,
+            durationMs,
+            durationLabel: formatDurationLabel(durationMs),
+            createdAt: now,
+            activatedAt: now,
+            expiresAt: expiresAt > 0 ? expiresAt : null,
+            maxUsers,
+            allowSameHomeIp: !!body.ipCheck,
+            source: 'roblox_game',
+            createdBy: robloxUsername || 'Roblox Game API',
+            robloxUserId: robloxUserId || null,
+            robloxUsername,
+            note,
+            revoked: false
+        };
+        const mirrorResult = await mirrorKeyToVisualsAdmin(keyString, mirrorPayload, 'PUT');
+        if (!mirrorResult.ok) {
+            pendingVisualsMirrors.set(keyString, mirrorPayload);
+        }
+
+        res.json({
+            success: true,
+            durationMs,
+            visualsAdminSynced: mirrorResult.ok === true,
+            ...buildRobloxKeyPayload(newKey, now)
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// 2. Check key status, remaining time, and tier (VIP / Plus / Basic)
+app.get('/api/roblox/key-status/:key', verifyRobloxGameApi, async (req, res) => {
+    try {
+        const cleanKey = String(req.params.key || '').trim().toUpperCase();
+        if (!cleanKey) return res.status(400).json({ success: false, error: 'Key parameter is required.' });
+        const record = await getKeyFromStorage(cleanKey);
+        if (!record) {
+            return res.status(404).json({
+                success: false,
+                valid: false,
+                key: cleanKey,
+                status: 'not_found',
+                tier: 'none',
+                error: 'Key not found.'
+            });
+        }
+        res.json({ success: true, ...buildRobloxKeyPayload(record) });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// 3. Verify & redeem a key for a Roblox player (tracks usedUsers / maxUsers)
+app.post('/api/roblox/verify-key', verifyRobloxGameApi, async (req, res) => {
+    try {
+        const body = req.body || {};
+        const cleanKey = String(body.key || '').trim().toUpperCase();
+        const playerId = String(body.robloxUserId || body.userId || '').trim();
+        if (!cleanKey) return res.status(400).json({ success: false, valid: false, error: 'key is required.' });
+
+        const record = await getKeyFromStorage(cleanKey);
+        if (!record) {
+            return res.status(404).json({ success: false, valid: false, key: cleanKey, status: 'not_found', tier: 'none', error: 'Invalid key.' });
+        }
+
+        const payload = buildRobloxKeyPayload(record);
+        if (!payload.valid) {
+            return res.status(403).json({ success: false, ...payload, error: `Key is ${payload.status}.` });
+        }
+
+        if (playerId) {
+            const tag = `rblx_${playerId}`;
+            const usedBy = Array.isArray(record.usedBy) ? [...record.usedBy] : [];
+            const maxUsers = Number(record.maxUsers) || 1;
+            if (!usedBy.includes(tag)) {
+                if (usedBy.length >= maxUsers) {
+                    return res.status(403).json({
+                        success: false,
+                        valid: false,
+                        ...payload,
+                        status: 'max_users_reached',
+                        error: `Key device/player limit reached (${maxUsers}).`
+                    });
+                }
+                usedBy.push(tag);
+                await updateKeyInStorage(cleanKey, {
+                    usedBy,
+                    usedUsers: usedBy.length,
+                    lastVerifiedAt: Date.now()
+                });
+                record.usedBy = usedBy;
+                record.usedUsers = usedBy.length;
+                bumpDashboardRevision();
+            }
+        }
+
+        res.json({ success: true, ...buildRobloxKeyPayload(record) });
+    } catch (e) {
+        res.status(500).json({ success: false, valid: false, error: e.message });
+    }
+});
+
+// 4. Update a key's tier (vip/plus/basic), extend/set time, or revoke/restore
+app.post('/api/roblox/update-key/:key', verifyRobloxGameApi, async (req, res) => {
+    try {
+        const cleanKey = String(req.params.key || '').trim().toUpperCase();
+        const body = req.body || {};
+        const record = await getKeyFromStorage(cleanKey);
+        if (!record) return res.status(404).json({ success: false, error: 'Key not found.' });
+
+        const patch = {};
+        const now = Date.now();
+
+        if (body.tier || body.plan || body.role) {
+            const nextTier = normalizeGameTier(body.tier || body.plan || body.role);
+            if (!nextTier) return res.status(400).json({ success: false, error: 'Invalid tier. Use basic, plus, or vip.' });
+            patch.tier = nextTier;
+        }
+
+        if (body.duration !== undefined || body.durationHours !== undefined || body.durationMinutes !== undefined || body.durationDays !== undefined || body.durationMs !== undefined) {
+            const ms = parseRobloxDurationMs(body);
+            if (body.extend === true && ms > 0) {
+                const base = (record.expiresAt && record.expiresAt > now) ? record.expiresAt : now;
+                patch.expiresAt = base + ms;
+            } else {
+                patch.expiresAt = ms === 0 ? 0 : now + ms;
+            }
+            if ((patch.tier || record.tier) !== 'basic') {
+                patch.subscriptionExpiresAt = patch.expiresAt;
+            }
+        }
+
+        if (body.status) {
+            const st = String(body.status).trim().toLowerCase();
+            if (st === 'revoked' || st === 'banned') {
+                patch.revoked = true;
+                patch.banned = st === 'banned';
+                patch.revokedAt = now;
+                patch.banReason = String(body.reason || `Key ${st} via Roblox Game API`);
+            } else if (st === 'active') {
+                patch.revoked = false;
+                patch.banned = false;
+                patch.banReason = '';
+            }
+        }
+
+        if (body.note !== undefined) patch.note = String(body.note).slice(0, 200);
+        if (body.maxUsers !== undefined) patch.maxUsers = Math.max(1, Math.min(1000, parseInt(body.maxUsers, 10) || 1));
+
+        await updateKeyInStorage(cleanKey, patch);
+        const updated = { ...record, ...patch };
+        bumpDashboardRevision();
+
+        // Mirror updates (tier / duration / revoked / status) to roblox-app-69feb Admin-Dashboard as well
+        const mirrorPatch = {};
+        if (patch.tier) mirrorPatch.tier = patch.tier === 'vip' ? 'VIP' : (patch.tier === 'plus' ? 'Plus' : 'Basic');
+        if (patch.expiresAt !== undefined) mirrorPatch.expiresAt = patch.expiresAt > 0 ? patch.expiresAt : null;
+        if (patch.revoked !== undefined) mirrorPatch.revoked = !!patch.revoked;
+        if (patch.maxUsers !== undefined) mirrorPatch.maxUsers = patch.maxUsers;
+        if (patch.note !== undefined) mirrorPatch.note = patch.note;
+        if (Object.keys(mirrorPatch).length > 0) {
+            await mirrorKeyToVisualsAdmin(cleanKey, mirrorPatch, 'PATCH');
+        }
+
+        res.json({ success: true, ...buildRobloxKeyPayload(updated, now) });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
     }
 });
 
