@@ -3454,12 +3454,20 @@ app.post('/api/verify-key', rateLimit('verify'), async (req, res) => {
         } else if (!isMultiUserKey && !keyData.adminCreated && keyData.userId && keyData.userId !== 'anonymous') {
             const matchesUid = (verifiedUser && verifiedUser.uid === keyData.userId) || (userId && userId === keyData.userId);
             const isGoogleAccount = !!verifiedUser && verifiedUser.firebase?.sign_in_provider !== 'anonymous';
+            const reqIpNorm = normalizeIp(getClientIp(req));
+            const keyIpNorm = normalizeIp(keyData.ip || '');
+            const isSameCreatorIp = !!(reqIpNorm && keyIpNorm && reqIpNorm === keyIpNorm);
             if (!matchesUid) {
-                if (isGoogleAccount) {
+                if (isGoogleAccount && !isSameCreatorIp) {
                     return res.status(403).json({ valid: false, error: 'This guest key is locked to the device that created it.' });
                 }
-                if (!keyData.activeSessionId) {
-                    await updateKeyInStorage(cleanKey, { userId });
+                if (!keyData.activeSessionId || isSameCreatorIp) {
+                    // Same browser/network transferring from Key Gateway origin -> Store Frontend origin:
+                    // smoothly re-bind to the Store's session/UID on 1st visit (no false block.html!).
+                    await updateKeyInStorage(cleanKey, {
+                        userId,
+                        ...(sessionId ? { activeSessionId: sessionId } : {})
+                    });
                 } else if (sessionId && keyData.activeSessionId && sessionId !== keyData.activeSessionId) {
                     return res.status(403).json({ valid: false, error: 'This guest key is locked to the device that created it.' });
                 }
